@@ -1,6 +1,6 @@
 import { Money, type MoneyProps } from '../../domain/shared/money.ts';
 import { InvalidArgumentError } from '../../domain/shared/domain-error.ts';
-import { requireNonEmpty } from '../../domain/shared/guards.ts';
+import { requireNonEmpty, requireUuid } from '../../domain/shared/guards.ts';
 import { computeWagerPayloadHash } from '../../domain/wagering/payload-hash.ts';
 import { decideIdempotency } from '../../domain/wagering/idempotency.ts';
 import {
@@ -107,8 +107,10 @@ interface ParsedCommand {
 }
 
 /** Validação de formato antes de abrir transação: payload inválido nunca toca o banco. */
-function parse(command: ProcessWagerCommand): ParsedCommand {
-  requireNonEmpty(command.idempotencyKey, 'idempotencyKey');
+function parse(raw: ProcessWagerCommand): ParsedCommand {
+  requireNonEmpty(raw.idempotencyKey, 'idempotencyKey');
+  // walletId vai para uma coluna uuid: formato inválido seria erro do banco (500), não 400.
+  const command: ProcessWagerCommand = { ...raw, walletId: requireUuid(raw.walletId, 'walletId') };
   if (!EXTERNAL_KINDS.includes(command.kind as WagerTransactionKind)) {
     throw new InvalidArgumentError(`kind must be one of ${EXTERNAL_KINDS.join(', ')}`);
   }

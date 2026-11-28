@@ -7,8 +7,11 @@ import { buildOrmConfig } from '../../../src/infrastructure/persistence/mikro-or
  * zero e migrado com as migrations de verdade. Nada de mock.
  */
 
+// Lido uma vez, ao carregar: testes podem trocar DATABASE_URL depois (ex.: o teste HTTP).
+const ADMIN_URL = process.env.DATABASE_URL;
+
 function adminUrl(): string {
-  const url = process.env.DATABASE_URL;
+  const url = ADMIN_URL;
   if (!url) {
     throw new Error('DATABASE_URL não definida. Rode via: docker compose run --rm tools bun run test:integration');
   }

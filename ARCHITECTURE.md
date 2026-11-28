@@ -85,7 +85,7 @@ Quando a resposta não chega (timeout, `503`), o provedor reenvia a mesma requis
 
 ## 4. Camadas
 
-**Status:** domínio, aplicação e persistência implementados; entradas (HTTP e fila) planejadas.
+**Status:** domínio, aplicação, persistência e HTTP implementados; entrada pela fila planejada.
 
 | Camada | Responsabilidade | Exemplos |
 |---|---|---|
@@ -103,6 +103,7 @@ O domínio não importa NestJS, MikroORM nem AWS. A aplicação depende de porta
 | `src/application/use-cases` | `CreateWallet`, `ProcessWagerTransaction`, `ResolvePendingTransaction` |
 | `src/application/errors.ts` | erros com `code` estável: `WALLET_NOT_FOUND`, `WALLET_ALREADY_EXISTS`, `IDEMPOTENCY_CONFLICT`, `TRANSIENT_FAILURE` |
 | `src/infrastructure/persistence` | MikroORM: schemas, mappers, repositórios, `PgUnitOfWork`, migrations |
+| `src/interfaces/http` | controllers Nest, leitura do corpo, filtro de erros, guard de autenticação |
 
 **`UnitOfWork`** (`PgUnitOfWork`): roda o trabalho em `em.transactional()` com um EntityManager novo, aplica três limites com `SET LOCAL` e traduz erros do driver para a aplicação:
 
@@ -362,9 +363,26 @@ Um `REFUND` ou `ROLLBACK` cuja referência ainda não existe fica em `PENDING_RE
 
 **Em aberto:** o limite exato de tentativas e o TTL.
 
-## 11. Tipos de erro e códigos HTTP
+## 11. API HTTP, erros e códigos
 
-**Status:** proposta; fecha na implementação da API.
+**Status:** API implementada e testada de ponta a ponta (`test/integration/http/api.test.ts`: aplicação Nest real numa porta, PostgreSQL real).
+
+| Endpoint | Sucesso | Observações |
+|---|---|---|
+| `POST /wallets` | 201 | wallet duplicada → 409 |
+| `GET /wallets/:walletId` | 200 | id que não é UUID → 400; inexistente → 404 |
+| `GET /wallets/:walletId/ledger?cursor=&limit=` | 200 | `limit` de 1 a 200 (padrão 50); cursor opaco (base64url da `walletVersion`, com prefixo de versão do formato); `nextCursor: null` na última página |
+| `POST /wagering/transactions` | 200 / 202 / 422 | header `Idempotency-Key` obrigatório (400 sem ele); ver tabela abaixo |
+| `GET /wagering/transactions/:transactionId` | 200 | 404 se não existir |
+| `GET /providers/:providerId/wagering/transactions/:externalTransactionId` | 200 | 404 se não existir |
+| `POST /wallets/:walletId/reconciliation` | 200 | divergência: `consistent: false`, log `warn` e nenhuma correção |
+| `GET /health/live`, `GET /health/ready` | 200 / 503 | abertos, sem autenticação |
+
+Todo erro sai no mesmo formato: `{ "error": { "code": "...", "message": "..." } }`, montado num único filtro (`src/interfaces/http/http-error.filter.ts`). Erro inesperado devolve `INTERNAL_ERROR` genérico e não vaza a mensagem interna, que pode conter dado financeiro.
+
+O corpo é lido em `request-parsing.ts`, que confere só a forma (tipos e presença). As regras de valor ficam no domínio e nos casos de uso, que valem igual para a fila. `amount` como número (`"amount": 25`) é recusado já na leitura.
+
+**Reconciliação provada com divergência real:** o teste corrompe o saldo de uma wallet direto no banco, desligando os triggers da sessão (só um superusuário consegue). O endpoint responde `consistent: false` com a diferença exata, registra o aviso e o saldo continua divergente: nada é corrigido em silêncio.
 
 | Situação | HTTP | Na fila | O provedor pode reenviar? |
 |---|---|---|---|
@@ -373,7 +391,10 @@ Um `REFUND` ou `ROLLBACK` cuja referência ainda não existe fica em `PENDING_RE
 | Payload inválido | `400` | DLQ | só depois de corrigir |
 | Conflito de idempotência | `409` | ack | não com essa key |
 | Regra de negócio | `422` | ack | não; o resultado é final |
-| Falha transitória | `503` | sem ack | sim, com a mesma key |
+| Falha transitória | `503` + `Retry-After` | sem ack | sim, com a mesma key |
+| Wallet ou transação inexistente | `404` | ack (sem wallet não há onde gravar) | não |
+
+O replay devolve o **mesmo status HTTP** da resposta original: uma aposta rejeitada continua 422 no replay.
 
 Taxonomia de `failureCode` (implementada em `src/domain/wagering/failure-code.ts`):
 
@@ -478,7 +499,7 @@ Verificado até aqui:
 
 **Status:** em aberto. Proposta: não implementar e deixar o ponto de extensão.
 
-Autenticação não pontua no desafio. A proposta é um `AuthGuard` no-op e uma porta `ProviderIdentityPort`, com este desenho para uma implementação real:
+Autenticação não pontua no desafio. O ponto de extensão já existe no código: `ProviderAuthGuard` (no-op, aplicado a todos os controllers de negócio, fora dos health checks) e a porta `ProviderIdentityPort`, em `src/interfaces/http/provider-auth.guard.ts`. Desenho para uma implementação real:
 
 - Keycloak como Identity Provider, um *client* por provedor de jogo, fluxo *client credentials*;
 - o provedor envia `Authorization: Bearer <token>`;
@@ -496,6 +517,7 @@ Depois dos casos de uso, o código foi revisado procurando falhas. Cada brecha e
 | Worker com `giveUp` não encerrava transação cuja referência também estava presa (dois ROLLBACK apontando um para o outro) | pendência eterna | rejeita com `REFERENCE_NOT_PROCESSED` |
 | Identificadores sem limite de tamanho | uma key de 10 MB seria aceita, indexada e repetida | máximo de 255 caracteres, validado antes de tocar o banco |
 | Processo travado com a transação aberta segurava o lock da wallet | wallet bloqueada até a conexão cair | `statement_timeout` e `idle_in_transaction_session_timeout` |
+| `walletId` que não é UUID chegava ao PostgreSQL | erro de sintaxe do banco virava 500 | `requireUuid` antes de qualquer consulta |
 
 **Comportamento conhecido, não tratado como brecha:** um provedor pode enviar vários `WIN` para a mesma `BET` com ids externos diferentes (rodadas com prêmios múltiplos, como free spins). Cada um credita. A idempotência protege contra a **mesma** operação repetida, não contra operações distintas legítimas.
 
