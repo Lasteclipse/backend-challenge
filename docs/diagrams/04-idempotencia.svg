@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 210" width="760" height="210" role="img" aria-label="50 requisições iguais: a constraint UNIQUE deixa só uma gravar">
+  <title>50 requisições iguais: a constraint UNIQUE deixa só uma gravar</title>
+  <style>
+    text { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; fill: #142120; }
+    .small { font-size: 11.5px; fill: #566968; }
+    .lbl { font-size: 11.5px; fill: #566968; font-family: ui-monospace, Consolas, "Liberation Mono", monospace; }
+    .mono { font-family: ui-monospace, Consolas, "Liberation Mono", monospace; font-size: 12px; }
+    .b { font-weight: 600; }
+    .node { fill: #ffffff; stroke: #142120; stroke-width: 1.3; }
+    .node-soft { fill: #f4f7f7; stroke: #b9c7c5; stroke-width: 1.3; }
+    .node-acc { fill: #d5eeea; stroke: #0f766e; stroke-width: 1.6; }
+    .node-purple { fill: #eeedfe; stroke: #534ab7; stroke-width: 1.3; }
+    .node-warn { fill: #fbead6; stroke: #a8530a; stroke-width: 1.3; stroke-dasharray: 5 4; }
+    .node-bad { fill: #ffffff; stroke: #b42318; stroke-width: 1.6; }
+    .node-good { fill: #ffffff; stroke: #157a3a; stroke-width: 1.6; }
+    .group { fill: none; stroke: #566968; stroke-width: 1.2; stroke-dasharray: 6 5; }
+    .edge { fill: none; stroke: #142120; stroke-width: 1.3; }
+    .edge-acc { fill: none; stroke: #0f766e; stroke-width: 1.8; }
+    .edge-acc-dash { fill: none; stroke: #0f766e; stroke-width: 1.6; stroke-dasharray: 5 4; }
+    .edge-dash { fill: none; stroke: #142120; stroke-width: 1.2; stroke-dasharray: 5 4; }
+    .life { stroke: #9aaba9; stroke-width: 1; stroke-dasharray: 3 4; }
+    .guide { stroke: #a8530a; stroke-width: 1.4; stroke-dasharray: 4 4; }
+    .axis { stroke: #d3dddc; stroke-width: 1; }
+    .t-acc { fill: #0f766e; } .t-bad { fill: #b42318; } .t-good { fill: #157a3a; } .t-warn { fill: #a8530a; } .t-purple { fill: #3c3489; }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#142120"/></marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0f766e"/></marker>
+  </defs>
+  <rect width="100%" height="100%" fill="#ffffff"/>
+  <rect class="node" x="20" y="20" width="120" height="26" rx="4"/><text x="80" y="38" text-anchor="middle" class="mono">req #1</text>
+  <rect class="node" x="20" y="58" width="120" height="26" rx="4"/><text x="80" y="76" text-anchor="middle" class="mono">req #2</text>
+  <rect class="node" x="20" y="96" width="120" height="26" rx="4"/><text x="80" y="114" text-anchor="middle" class="mono">req #3</text>
+  <text x="80" y="140" text-anchor="middle" class="small">…</text>
+  <rect class="node" x="20" y="162" width="120" height="26" rx="4"/><text x="80" y="180" text-anchor="middle" class="mono">req #50</text>
+  <path class="edge" d="M140 33 C210 33 220 100 276 100"/>
+  <path class="edge" d="M140 71 C210 71 220 100 276 100"/>
+  <path class="edge" d="M140 109 C210 109 220 100 276 100"/>
+  <path class="edge" d="M140 175 C210 175 220 100 276 100" marker-end="url(#a)"/>
+  <text x="200" y="20" class="lbl">mesma key</text>
+  <rect class="node-acc" x="280" y="62" width="200" height="76" rx="6"/>
+  <text x="380" y="90" text-anchor="middle" class="b t-acc">INSERT no banco</text>
+  <text x="380" y="110" text-anchor="middle" class="mono">UNIQUE(idempotency_key)</text>
+  <text x="380" y="127" text-anchor="middle" class="small">só uma entra</text>
+  <path class="edge" d="M480 85 C520 85 520 40 546 40" marker-end="url(#a)"/>
+  <line class="edge" x1="480" y1="100" x2="546" y2="100" marker-end="url(#a)"/>
+  <path class="edge" d="M480 115 C520 115 520 160 546 160" marker-end="url(#a)"/>
+  <rect class="node-good" x="550" y="20" width="190" height="40" rx="5"/>
+  <text x="645" y="45" text-anchor="middle"><tspan class="b t-good">1</tspan> grava e debita</text>
+  <rect class="node" x="550" y="80" width="190" height="40" rx="5"/>
+  <text x="645" y="105" text-anchor="middle"><tspan class="b">49</tspan> recebem a resposta original</text>
+  <rect class="node-bad" x="550" y="140" width="190" height="40" rx="5"/>
+  <text x="645" y="165" text-anchor="middle">hash diferente: <tspan class="b t-bad">409</tspan></text>
+</svg>
