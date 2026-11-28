@@ -1,0 +1,79 @@
+name: wagering
+
+x-app-base: &app-base
+  build: .
+  image: wagering-processor:local
+  env_file: .env.docker
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: wager
+      POSTGRES_PASSWORD: wager
+      POSTGRES_DB: wager
+    ports: ["5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wager -d wager"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  localstack:
+    image: localstack/localstack:4.0
+    environment:
+      SERVICES: sqs
+      AWS_DEFAULT_REGION: us-east-1
+    ports: ["4566:4566"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:4566/_localstack/health | grep -q sqs"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  # One-shot: aplica migrations e encerra (evita N réplicas migrando juntas).
+  migrate:
+    <<: *app-base
+    command: ["bun", "run", "migration:up"]
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # One-shot: cria fila FIFO + DLQ com redrive policy (idempotente).
+  sqs-init:
+    <<: *app-base
+    command: ["bun", "run", "scripts/init-sqs.ts"]
+    restart: "no"
+    depends_on:
+      localstack: { condition: service_healthy }
+
+  app:
+    <<: *app-base
+    command: ["bun", "src/main.ts"]
+    deploy:
+      replicas: 3
+    restart: unless-stopped
+    # Tempo para, no SIGTERM, concluir mensagens em andamento / devolver visibilidade.
+    stop_grace_period: 30s
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      sqs-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://localhost:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports: ["3000:80"]
+    volumes:
+      - ./docker/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      app: { condition: service_healthy }
+
+volumes:
+  pgdata:
