@@ -1,12 +1,7 @@
 # Arquitetura
 
-Este documento registra as decisões técnicas do processador de apostas, os trade-offs de cada uma e o que ainda falta. Ele é atualizado conforme a implementação avança.
+Este documento registra as decisões técnicas do processador de apostas, os trade-offs de cada uma, as provas (testes) de cada garantia e as limitações conhecidas.
 
-Cada seção indica o status:
-
-- **Implementado**: existe no código e foi testado.
-- **Planejado**: decisão tomada, implementação ainda não feita.
-- **Em aberto**: decisão ainda não tomada.
 
 ## Sumário
 
@@ -32,7 +27,7 @@ Cada seção indica o status:
 
 ## 1. Visão geral
 
-**Status:** infraestrutura implementada; processamento planejado.
+**Status:** implementado.
 
 O serviço recebe operações de apostas (`BET`, `WIN`, `LOSS`, `REFUND`, `ROLLBACK`) de provedores de jogos e mantém o saldo de cada carteira correto mesmo com mensagens duplicadas, fora de ordem ou processadas ao mesmo tempo em várias instâncias.
 
@@ -86,7 +81,7 @@ Quando a resposta não chega (timeout, `503`), o provedor reenvia a mesma requis
 
 ## 4. Camadas
 
-**Status:** domínio, aplicação, persistência e HTTP implementados; entrada pela fila planejada.
+**Status:** implementado.
 
 | Camada | Responsabilidade | Exemplos |
 |---|---|---|
@@ -118,7 +113,7 @@ Se o processo **morrer**, o PostgreSQL desfaz a transação quando a conexão ca
 
 ## 5. Modelo de domínio
 
-**Status:** implementado e testado (169 testes de unidade). `InboxMessage`, `OutboxMessage` e os eventos de integração vêm junto com a mensageria.
+**Status:** implementado e testado. `InboxMessage`, `OutboxMessage` e os eventos de integração ficam em `src/domain/messaging` (seções 8 e 9).
 
 | Arquivo | Conteúdo |
 |---|---|
@@ -384,7 +379,7 @@ Provas:
 
 ## 10. Status da transação e referências fora de ordem
 
-**Status:** transições e resolução implementadas e testadas; o agendamento do worker (backoff, limite) vem com a mensageria.
+**Status:** implementado e testado.
 
 **Resolução imediata.** Quando uma transação é decidida, o caso de uso procura, na mesma transação SQL, as operações da mesma wallet em `PENDING_REFERENCE` que esperavam por ela e as resolve na hora. Na prática, um ROLLBACK que chegou antes da BET é aplicado assim que a BET chega, sem esperar o worker.
 
@@ -408,7 +403,6 @@ Tentar sair de um estado terminal é erro de programação (`InvalidTransactionS
 
 Um `REFUND` ou `ROLLBACK` cuja referência ainda não existe fica em `PENDING_REFERENCE`. Um worker agendado tenta de novo com backoff exponencial. Esgotado o limite, vira `REJECTED` com `REFERENCE_NOT_FOUND` e o evento correspondente é publicado.
 
-**Em aberto:** o limite exato de tentativas e o TTL.
 
 ## 11. API HTTP, erros e códigos
 
@@ -490,7 +484,15 @@ O trigger é deferred porque, dentro da transação, a wallet é atualizada ante
 
 **Paginação do ledger** usa a `wallet_version` como cursor: ela é única, nunca muda e segue a ordem exata dos lançamentos, então a página é estável mesmo com lançamentos novos chegando. A primeira versão usava o id (UUIDv7) e falhou no teste: dois lançamentos no mesmo milissegundo saíam fora de ordem.
 
-Migrations versionadas e reversíveis (`up` e `down`) pelo MikroORM, aplicadas pelo container `migrate` antes das réplicas subirem.
+Migrations versionadas e reversíveis (`up` e `down`) pelo MikroORM, aplicadas pelo container `migrate` antes das réplicas subirem:
+
+| Migration | Conteúdo |
+|---|---|
+| `Migration20261128000000_InitialSchema` | tabelas, constraints, triggers do ledger e da wallet, inbox e outbox |
+| `Migration20261128120000_ObservedBalance` | `observed_balance`: saldo devolvido no replay (seção 7) |
+| `Migration20261129000000_ReferenceRetry` | `reference_attempts` e `next_reference_attempt_at` para o worker de pendências (seção 10) |
+
+O schema evoluiu com migrations novas, nunca editando uma já commitada.
 
 **Testes de integração** (PostgreSQL real, banco descartável por arquivo de teste):
 
@@ -586,14 +588,18 @@ As rotas entram nas métricas pelo **padrão** (`/wallets/:walletId`), não pela
 
 ## 15. Autenticação
 
-**Status:** em aberto. Proposta: não implementar e deixar o ponto de extensão.
+**Status:** não implementada, por decisão; ponto de extensão no código.
 
-Autenticação não pontua no desafio. O ponto de extensão já existe no código: `ProviderAuthGuard` (no-op, aplicado a todos os controllers de negócio, fora dos health checks) e a porta `ProviderIdentityPort`, em `src/interfaces/http/provider-auth.guard.ts`. Desenho para uma implementação real:
+**Decisão:** a autenticação não pontua no desafio, e o enunciado pede que ela não dispute tempo com correção financeira, concorrência e idempotência. O tempo foi para essas garantias. Integrar um Identity Provider de verdade (Keycloak no compose, realm, clients e validação de JWT) é trabalho bem delimitado, mas não muda nenhuma das garantias avaliadas.
+
+O ponto de extensão já existe: `ProviderAuthGuard` (no-op, aplicado a todos os controllers de negócio, fora dos health checks e do `/metrics`) e a porta `ProviderIdentityPort`, em `src/interfaces/http/provider-auth.guard.ts`. Desenho para a implementação real:
 
 - Keycloak como Identity Provider, um *client* por provedor de jogo, fluxo *client credentials*;
 - o provedor envia `Authorization: Bearer <token>`;
 - o guard valida o token e confere que o `providerId` do corpo é o mesmo do token, para um provedor não enviar operações em nome de outro;
 - health checks ficam abertos; mensagens da fila são canal interno confiável, mas o `providerId` delas passa pelas mesmas validações de domínio.
+
+O que mudaria no código: um adaptador `KeycloakProviderIdentity` implementando a porta (validação do JWT pela chave pública do realm, via JWKS), o guard devolvendo 401 sem identidade e 403 com `providerId` divergente, e um serviço `keycloak` no compose com o realm importado na subida. Nenhuma mudança em domínio, casos de uso ou persistência.
 
 ## 16. Revisão de brechas
 
@@ -612,6 +618,13 @@ Depois dos casos de uso, o código foi revisado procurando falhas. Cada brecha e
 
 ## 17. Limitações conhecidas
 
-- O nginx resolve as réplicas pelo DNS do Docker; é um balanceador para ambiente local, não para produção.
-- A imagem do LocalStack está fixada em 4.0 (ver seção 3).
-- O ambiente local não tem autenticação: qualquer cliente que alcance `localhost:3000` consegue chamar a API.
+- **Sem autenticação** (seção 15): qualquer cliente que alcance `localhost:3000` consegue chamar a API.
+- **Lock pessimista por wallet** serializa as operações de uma mesma carteira. Para o padrão de uso (um jogador fazendo apostas em sequência), a espera é curta e medida em `wallet_lock_wait_seconds`. Uma carteira com centenas de operações por segundo, como uma conta de house ou jackpot compartilhada, viraria gargalo; nesse caso, o caminho seria particionar o saldo (sub-wallets) ou mudar para update condicionado.
+- **Métricas por instância**, em memória: um reinício zera os contadores daquela réplica. É o comportamento esperado pelo Prometheus, que trata o reset no `rate()`. Não há dashboard; as métricas estão prontas para um.
+- **Eventos publicados em fila SQS** (`wager-events.fifo`) e não num tópico SNS com várias assinaturas. Para vários consumidores independentes, o próximo passo seria SNS com uma fila por consumidor.
+- **Entrega dos eventos é pelo menos uma vez**: em caso de queda entre o envio e a marcação, o mesmo evento sai de novo. O consumidor final deduplica pelo `eventId` (o FIFO ajuda por 5 minutos com o `MessageDeduplicationId`, mas não é a garantia).
+- **Uma moeda por carteira**: o modelo é multi-moeda e os conflitos de moeda são testados, mas conversão entre moedas está fora de escopo.
+- **Reversão parcial** está fora de escopo, como define o enunciado: `REFUND` e `ROLLBACK` exigem o valor exato da referência.
+- **nginx** resolve as réplicas pelo DNS do Docker; é um balanceador para o ambiente local, não para produção.
+- **LocalStack fixado em 4.0** (seção 3).
+- **Teste de carga** (diferencial opcional) não foi feito.
