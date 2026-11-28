@@ -1,0 +1,4 @@
+[test]
+# Testes de integração criam um banco real e alguns sobem processos separados:
+# o padrão de 5 s por teste é curto para eles.
+timeout = 30000

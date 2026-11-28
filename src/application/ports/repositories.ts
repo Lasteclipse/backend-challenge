@@ -25,11 +25,16 @@ export interface WagerTransactionRepository {
   findById(id: string): Promise<WagerTransaction | undefined>;
   findByIdempotencyKey(idempotencyKey: string): Promise<WagerTransaction | undefined>;
   findByProviderExternalId(providerId: string, externalTransactionId: string): Promise<WagerTransaction | undefined>;
-  insert(transaction: WagerTransaction, at: Date): Promise<void>;
+  /** `observedBalance`: saldo da wallet quando a transação foi decidida (devolvido no replay). */
+  insert(transaction: WagerTransaction, at: Date, observedBalance?: Money): Promise<void>;
   /** Grava a mudança de status. Só altera linhas ainda não terminais. */
-  saveStatus(transaction: WagerTransaction, at: Date): Promise<void>;
+  saveStatus(transaction: WagerTransaction, at: Date, observedBalance?: Money): Promise<void>;
   /** A transação já foi revertida por um REFUND ou ROLLBACK processado? */
   isReversed(transactionId: string): Promise<boolean>;
+  /** Saldo observado gravado com a transação. */
+  observedBalance(transactionId: string): Promise<Money | undefined>;
+  /** Transações em PENDING_REFERENCE que esperam por (providerId, externalTransactionId). */
+  findPendingReferencing(providerId: string, externalTransactionId: string): Promise<WagerTransaction[]>;
 }
 
 export interface LedgerPage {

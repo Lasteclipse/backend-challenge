@@ -54,6 +54,8 @@ export interface WagerTransactionRecord {
   referenceTransactionId: string | null;
   status: string;
   failureCode: string | null;
+  /** Saldo da wallet no momento em que a transação foi decidida (para o replay). */
+  observedBalance: string | null;
   createdAt: Date;
   processedAt: Date | null;
   updatedAt: Date;
@@ -79,6 +81,7 @@ export const WagerTransactionSchema = new EntitySchema<WagerTransactionRecord>({
     referenceTransactionId: { type: 'uuid', nullable: true },
     status: { type: 'text' },
     failureCode: { type: 'text', nullable: true },
+    observedBalance: { ...money, nullable: true },
     createdAt: timestamptz,
     processedAt: { ...timestamptz, nullable: true },
     updatedAt: timestamptz,

@@ -31,7 +31,10 @@ async function existingFunctions(): Promise<string[]> {
 describe('Migrations', () => {
   test('up cria todas as tabelas, funções e triggers', async () => {
     const applied = await db.orm.migrator.up();
-    expect(applied.map((m) => m.name)).toEqual(['Migration20261128000000_InitialSchema']);
+    expect(applied.map((m) => m.name)).toEqual([
+      'Migration20261128000000_InitialSchema',
+      'Migration20261128120000_ObservedBalance',
+    ]);
     expect(await existingTables()).toEqual(TABLES);
     expect(await existingFunctions()).toEqual(['ledger_reject_mutation', 'wallets_require_matching_ledger']);
   });
@@ -40,8 +43,18 @@ describe('Migrations', () => {
     expect(await db.orm.migrator.up()).toHaveLength(0);
   });
 
-  test('down desfaz tudo: sem tabelas nem funções', async () => {
+  test('down de uma migration desfaz só a última', async () => {
     await db.orm.migrator.down();
+    const cols = await db.orm.em.fork().execute<Array<{ column_name: string }>>(
+      `select column_name from information_schema.columns
+        where table_name = 'wager_transactions' and column_name = 'observed_balance'`,
+    );
+    expect(cols).toHaveLength(0);
+    expect(await existingTables()).toEqual(TABLES);
+  });
+
+  test('down até o início desfaz tudo: sem tabelas nem funções', async () => {
+    await db.orm.migrator.down({ to: 0 });
     expect(await existingTables()).toEqual([]);
     expect(await existingFunctions()).toEqual([]);
   });

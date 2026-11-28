@@ -38,6 +38,15 @@ export class InsufficientFundsError extends DomainError {
   }
 }
 
+/** Crédito levaria o saldo além do que o armazenamento comporta. */
+export class BalanceLimitExceededError extends DomainError {
+  readonly code = 'BALANCE_LIMIT_EXCEEDED';
+
+  constructor(balance: string, requested: string) {
+    super(`Balance limit exceeded: balance ${balance}, credit ${requested}`);
+  }
+}
+
 /** Dados inválidos ao criar uma entidade do domínio (contrato quebrado). */
 export class InvalidArgumentError extends DomainError {
   readonly code = 'INVALID_ARGUMENT';

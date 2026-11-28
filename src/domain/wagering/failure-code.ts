@@ -23,6 +23,8 @@ export enum FailureCode {
   CurrencyMismatch = 'CURRENCY_MISMATCH',
   /** O playerId da operação não é o dono da wallet. */
   WalletMismatch = 'WALLET_MISMATCH',
+  /** Crédito levaria o saldo além do limite armazenável (999999999999999999.99). */
+  BalanceLimitExceeded = 'BALANCE_LIMIT_EXCEEDED',
   /** Erro permanente de infraestrutura (status FAILED). */
   PermanentInfrastructureError = 'PERMANENT_INFRASTRUCTURE_ERROR',
 }

@@ -342,6 +342,85 @@ describe('Guardas de programação', () => {
   });
 });
 
+describe('Limite de saldo', () => {
+  test('WIN que estouraria o armazenamento: BALANCE_LIMIT_EXCEEDED, sem tocar o saldo', () => {
+    const { wallet, ledger } = scenario('999999999999999999.00');
+    const win = makeTx(Kind.Win, { amount: '1.00' });
+    expect(processTx(wallet, ledger, win)).toMatchObject({
+      status: Status.Rejected,
+      failureCode: FailureCode.BalanceLimitExceeded,
+    });
+    expect(wallet.version).toBe(1);
+  });
+});
+
+describe('Propriedades sob sequências aleatórias', () => {
+  /** PRNG determinístico (mulberry32): a mesma semente reproduz a mesma sequência. */
+  function rng(seed: number) {
+    let a = seed;
+    return () => {
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  test.each(Array.from({ length: 25 }, (_, i) => i + 1))('semente %d: 200 operações mantêm as invariantes', (seed) => {
+    const rand = rng(seed);
+    const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)]!;
+    const amount = () => `${Math.floor(rand() * 60)}.${String(Math.floor(rand() * 100)).padStart(2, '0')}`;
+
+    const { wallet, ledger } = scenario(amount() === '0.00' ? '10.00' : '50.00');
+    const all: WagerTransaction[] = [];
+    const reversed = new Set<string>();
+    const byExternal = new Map<string, WagerTransaction>();
+
+    for (let step = 0; step < 200; step++) {
+      const processed = all.filter((t) => t.status === Status.Processed);
+      const kind = pick([Kind.Bet, Kind.Bet, Kind.Win, Kind.Loss, Kind.Refund, Kind.Rollback]);
+      const target = processed.length && rand() < 0.85 ? pick(processed) : pick(all.length ? all : [undefined]);
+      let tx: WagerTransaction;
+      try {
+        tx =
+          kind === Kind.Refund || kind === Kind.Rollback
+            ? makeTx(kind, {
+                // às vezes valor certo, às vezes errado; às vezes referência inexistente
+                amount: target && rand() < 0.8 ? target.money.toJSON().amount : amount(),
+                referenceExternalTransactionId: target?.externalTransactionId ?? `missing-${step}`,
+              })
+            : makeTx(kind, { amount: kind === Kind.Loss ? amount() : amount() === '0.00' ? '0.01' : amount() });
+      } catch {
+        continue; // valor zero em tipo que exige positivo: recusado na criação, ok
+      }
+      const reference = tx.referenceExternalTransactionId ? byExternal.get(tx.referenceExternalTransactionId) : undefined;
+      const before = wallet.balance;
+      const versionBefore = wallet.version;
+      const out = processTx(wallet, ledger, tx, {
+        reference,
+        referenceAlreadyReversed: reference ? reversed.has(reference.id) : false,
+      });
+      all.push(tx);
+      byExternal.set(tx.externalTransactionId, tx);
+
+      // Invariantes depois de cada passo
+      expect(wallet.balance.isNegative()).toBe(false);
+      expect(wallet.balance.equals(ledgerBalance(ledger))).toBe(true);
+      expect(wallet.version).toBe(ledger.length);
+      if (out.status !== Status.Processed || !out.entry) {
+        expect(wallet.balance.equals(before)).toBe(true); // rejeição/pendência/LOSS não mexe no saldo
+        expect(wallet.version).toBe(versionBefore);
+      }
+      if (out.status === Status.Processed && tx.requiresReference()) {
+        expect(reversed.has(reference!.id)).toBe(false); // nunca reverte duas vezes
+        reversed.add(reference!.id);
+      }
+    }
+    // Um lançamento por transação, no máximo.
+    expect(new Set(ledger.map((e) => e.transactionId)).size).toBe(ledger.length);
+  });
+});
+
 describe('Rodada completa', () => {
   test('BET → WIN → ROLLBACK do WIN → REFUND da BET: saldo e ledger batem a cada passo', () => {
     const { wallet, ledger } = scenario('1000.00');

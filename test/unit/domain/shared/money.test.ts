@@ -79,6 +79,16 @@ describe('Money: aritmética exata', () => {
   });
 });
 
+describe('Money: limite de armazenamento', () => {
+  test('o maior valor aceito não excede o limite; somar 0.01 excede', () => {
+    const max = brl('999999999999999999.99');
+    expect(max.exceedsStorageLimit()).toBe(false);
+    expect(max.add(brl('0.01')).exceedsStorageLimit()).toBe(true);
+    expect(max.negate().exceedsStorageLimit()).toBe(false);
+    expect(max.negate().subtract(brl('0.01')).exceedsStorageLimit()).toBe(true);
+  });
+});
+
 describe('Money: imutabilidade', () => {
   test('operações devolvem nova instância e não alteram a original', () => {
     const original = brl('100.00');

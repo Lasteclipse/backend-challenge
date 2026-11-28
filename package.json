@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "test:unit": "bun test test/unit",
-    "test:integration": "bun test test/integration --timeout 30000"
+    "test:integration": "bun test test/integration"
   },
   "dependencies": {
     "@aws-sdk/client-sqs": "^3.1178.0",

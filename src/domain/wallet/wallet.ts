@@ -1,5 +1,6 @@
 import { Money } from '../shared/money.ts';
 import {
+  BalanceLimitExceededError,
   CurrencyMismatchError,
   InsufficientFundsError,
   InvalidArgumentError,
@@ -128,9 +129,18 @@ export class Wallet {
     return this.apply(LedgerDirection.Debit, money, transactionId, at);
   }
 
-  /** Credita e devolve o lançamento CREDIT. */
+  /** O crédito cabe no limite de armazenamento do saldo? */
+  canCredit(money: Money): boolean {
+    this.assertSameCurrency(money);
+    return !this._balance.add(money).exceedsStorageLimit();
+  }
+
+  /** Credita e devolve o lançamento CREDIT. Lança BalanceLimitExceededError se o saldo estourar o limite. */
   credit(money: Money, transactionId: string, at: Date): WalletLedgerEntry {
     this.assertMovementAmount(money);
+    if (!this.canCredit(money)) {
+      throw new BalanceLimitExceededError(this._balance.toString(), money.toString());
+    }
     return this.apply(LedgerDirection.Credit, money, transactionId, at);
   }
 

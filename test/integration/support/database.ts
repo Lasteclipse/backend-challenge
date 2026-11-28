@@ -33,6 +33,8 @@ async function withAdmin<T>(fn: (orm: MikroORM) => Promise<T>): Promise<T> {
 export interface TestDatabase {
   orm: MikroORM;
   name: string;
+  /** URL de conexão deste banco (para processos separados). */
+  url: string;
   /** Fecha a conexão e apaga o banco. */
   destroy(): Promise<void>;
 }
@@ -55,6 +57,7 @@ export async function createTestDatabase(
   return {
     orm,
     name,
+    url: urlForDatabase(name),
     async destroy() {
       await orm.close(true);
       await withAdmin((admin) => admin.em.execute(`drop database if exists ${name} with (force)`));

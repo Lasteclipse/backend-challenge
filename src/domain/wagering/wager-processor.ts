@@ -91,6 +91,9 @@ export function applyWagerTransaction(input: ApplyWagerInput): ApplyWagerOutcome
       tx.kind === WagerTransactionKind.Bet ? FailureCode.InsufficientFunds : FailureCode.ReversalWouldOverdraw,
     );
   }
+  if (direction === LedgerDirection.Credit && !wallet.canCredit(tx.money)) {
+    return reject(FailureCode.BalanceLimitExceeded);
+  }
 
   const entry =
     direction === LedgerDirection.Debit ? wallet.debit(tx.money, tx.id, at) : wallet.credit(tx.money, tx.id, at);

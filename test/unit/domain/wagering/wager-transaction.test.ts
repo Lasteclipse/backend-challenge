@@ -50,6 +50,15 @@ describe('WagerTransaction.create: validação', () => {
     expect(() => makeTx(kind, { amount: '0.00', ...ref })).toThrow(InvalidArgumentError);
   });
 
+  test.each(['externalTransactionId', 'idempotencyKey', 'roundId', 'gameId', 'providerId'])(
+    '%s acima de 255 caracteres é recusado',
+    (field) => {
+      const key = field === 'idempotencyKey' ? {} : { idempotencyKey: 'short-key' };
+      expect(() => makeTx(Kind.Bet, { ...key, [field]: 'x'.repeat(256) })).toThrow(InvalidArgumentError);
+      expect(makeTx(Kind.Bet, { ...key, [field]: 'x'.repeat(255) }).status).toBe(Status.Pending);
+    },
+  );
+
   test('LOSS aceita valor zero', () => {
     expect(makeTx(Kind.Loss, { amount: '0.00' }).money.isZero()).toBe(true);
   });

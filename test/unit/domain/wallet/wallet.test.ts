@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { Wallet } from '../../../../src/domain/wallet/wallet.ts';
 import { LedgerDirection } from '../../../../src/domain/wallet/wallet-ledger-entry.ts';
 import {
+  BalanceLimitExceededError,
   CurrencyMismatchError,
   InsufficientFundsError,
   InvalidArgumentError,
@@ -106,6 +107,16 @@ describe('Wallet.debit e credit', () => {
     expect(() => wallet.canDebit(usd('10.00'))).toThrow(CurrencyMismatchError);
     expect(wallet.balance.equals(brl('100.00'))).toBe(true);
     expect(wallet.version).toBe(1);
+  });
+
+  test('crédito que estouraria o limite de armazenamento é recusado sem mudar nada', () => {
+    const { wallet } = openWallet('999999999999999999.00');
+    expect(wallet.canCredit(brl('0.99'))).toBe(true);
+    expect(wallet.canCredit(brl('1.00'))).toBe(false);
+    expect(() => wallet.credit(brl('1.00'), 'x', later)).toThrow(BalanceLimitExceededError);
+    expect(wallet.version).toBe(1);
+    wallet.credit(brl('0.99'), 'y', later);
+    expect(wallet.balance.toJSON().amount).toBe('999999999999999999.99');
   });
 
   test('canDebit não altera estado', () => {

@@ -64,7 +64,11 @@ export function toWagerTransaction(r: WagerTransactionRecord): WagerTransaction 
   });
 }
 
-export function fromWagerTransaction(tx: WagerTransaction, updatedAt: Date): WagerTransactionRecord {
+export function fromWagerTransaction(
+  tx: WagerTransaction,
+  updatedAt: Date,
+  observedBalance?: Money,
+): WagerTransactionRecord {
   return {
     id: tx.id,
     providerId: tx.providerId,
@@ -82,6 +86,7 @@ export function fromWagerTransaction(tx: WagerTransaction, updatedAt: Date): Wag
     referenceTransactionId: tx.referenceTransactionId ?? null,
     status: tx.status,
     failureCode: tx.failureCode ?? null,
+    observedBalance: observedBalance ? amountOf(observedBalance) : null,
     createdAt: tx.createdAt,
     processedAt: tx.processedAt ?? null,
     updatedAt,

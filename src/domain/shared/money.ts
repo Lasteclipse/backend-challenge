@@ -19,6 +19,8 @@ export const MONEY_MAX_INTEGER_DIGITS = 18;
 const AMOUNT_PATTERN = new RegExp(`^(0|[1-9]\\d{0,${MONEY_MAX_INTEGER_DIGITS - 1}})\\.\\d{${MONEY_SCALE}}$`);
 const CURRENCY_PATTERN = /^[A-Z]{3}$/;
 const MINOR_PER_UNIT = 10n ** BigInt(MONEY_SCALE);
+/** Maior valor representável: 999999999999999999.99 (cabe em numeric(20,2)). */
+const MAX_ABS_MINOR = 10n ** BigInt(MONEY_MAX_INTEGER_DIGITS + MONEY_SCALE) - 1n;
 
 /**
  * Valor monetário imutável.
@@ -83,6 +85,14 @@ export class Money {
 
   isNegative(): boolean {
     return this.minor < 0n;
+  }
+
+  /**
+   * O valor passou do que o armazenamento comporta (numeric(20,2))? Somas
+   * podem passar; quem grava (Wallet, ledger) precisa recusar antes do banco.
+   */
+  exceedsStorageLimit(): boolean {
+    return (this.minor < 0n ? -this.minor : this.minor) > MAX_ABS_MINOR;
   }
 
   isLessThan(other: Money): boolean {

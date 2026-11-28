@@ -81,6 +81,9 @@ export class WalletLedgerEntry {
     if (props.balanceBefore.isNegative() || props.balanceAfter.isNegative()) {
       throw new InvalidLedgerEntryError('ledger balances cannot be negative');
     }
+    if (props.balanceAfter.exceedsStorageLimit()) {
+      throw new InvalidLedgerEntryError('ledger balance exceeds the storage limit');
+    }
     if (!expectedAfter(props.direction, props.balanceBefore, props.money).equals(props.balanceAfter)) {
       throw new InvalidLedgerEntryError(
         `unbalanced entry: ${props.balanceBefore.toString()} ${props.direction} ${props.money.toString()} != ${props.balanceAfter.toString()}`,

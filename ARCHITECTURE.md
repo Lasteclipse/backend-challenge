@@ -24,7 +24,8 @@ Cada seção indica o status:
 12. [Garantias no schema](#12-garantias-no-schema)
 13. [Execução local (Docker)](#13-execução-local-docker)
 14. [Autenticação](#14-autenticação)
-15. [Limitações conhecidas](#15-limitações-conhecidas)
+15. [Revisão de brechas](#15-revisão-de-brechas)
+16. [Limitações conhecidas](#16-limitações-conhecidas)
 
 ---
 
@@ -84,7 +85,7 @@ Quando a resposta não chega (timeout, `503`), o provedor reenvia a mesma requis
 
 ## 4. Camadas
 
-**Status:** planejado.
+**Status:** domínio, aplicação e persistência implementados; entradas (HTTP e fila) planejadas.
 
 | Camada | Responsabilidade | Exemplos |
 |---|---|---|
@@ -94,6 +95,24 @@ Quando a resposta não chega (timeout, `503`), o provedor reenvia a mesma requis
 | Infraestrutura | implementar as portas: banco, fila, logs | repositórios MikroORM, cliente SQS, outbox publisher |
 
 O domínio não importa NestJS, MikroORM nem AWS. A aplicação depende de portas (interfaces) que a infraestrutura implementa. HTTP e fila chamam **o mesmo** caso de uso.
+
+| Pasta | Conteúdo |
+|---|---|
+| `src/domain` | regras de negócio puras |
+| `src/application/ports` | interfaces: repositórios, `UnitOfWork`, `Clock` |
+| `src/application/use-cases` | `CreateWallet`, `ProcessWagerTransaction`, `ResolvePendingTransaction` |
+| `src/application/errors.ts` | erros com `code` estável: `WALLET_NOT_FOUND`, `WALLET_ALREADY_EXISTS`, `IDEMPOTENCY_CONFLICT`, `TRANSIENT_FAILURE` |
+| `src/infrastructure/persistence` | MikroORM: schemas, mappers, repositórios, `PgUnitOfWork`, migrations |
+
+**`UnitOfWork`** (`PgUnitOfWork`): roda o trabalho em `em.transactional()` com um EntityManager novo, aplica três limites com `SET LOCAL` e traduz erros do driver para a aplicação:
+
+| Limite | Padrão | Protege contra |
+|---|---|---|
+| `lock_timeout` | 5 s | esperar para sempre pelo lock de uma wallet |
+| `statement_timeout` | 10 s | uma instrução segurar a wallet indefinidamente |
+| `idle_in_transaction_session_timeout` | 30 s | processo travado (vivo, mas parado) com a transação aberta e a wallet presa |
+
+Se o processo **morrer**, o PostgreSQL desfaz a transação quando a conexão cai e solta o lock (testado com `SIGKILL`, seção 6.1). Timeout de lock (`55P03`), deadlock (`40P01`), falha de serialização (`40001`) e banco indisponível viram `TransientInfrastructureError`: nada foi gravado e reenviar é seguro.
 
 ## 5. Modelo de domínio
 
@@ -199,7 +218,7 @@ O enunciado pede que interpretações adicionais sejam documentadas:
 
 ## 6. Concorrência
 
-**Status:** decidido; implementação planejada.
+**Status:** implementado e testado com paralelismo real (seção 6.1).
 
 **Decisão: lock pessimista por wallet** com `SELECT … FOR UPDATE` dentro da transação que grava transação, saldo, ledger, inbox e outbox.
 
@@ -225,11 +244,47 @@ Proteções adicionais:
 
 - `CHECK (balance >= 0)` no schema: o banco recusa saldo negativo mesmo se o código errar;
 - `lock_timeout` na transação: espera longa vira erro transitório (`503` ou nova tentativa) e entra na métrica de conflitos de lock;
-- nenhuma chamada externa com o lock aberto; a publicação de eventos vai para a outbox.
+- nenhuma chamada externa com o lock aberto; a publicação de eventos vai para a outbox;
+- gravação do saldo condicionada à version lida (`WHERE version = ?`): uma segunda barreira, independente do lock.
+
+### 6.1 Provas
+
+`test/integration/application/concurrency.test.ts` e `multi-process.test.ts`, contra PostgreSQL real, com as chamadas disparadas ao mesmo tempo (`Promise.all`, cada uma na sua conexão e transação):
+
+| Cenário | Resultado verificado |
+|---|---|
+| Mesma aposta enviada 50 vezes em paralelo | 1 decisão + 49 replays com o mesmo `transactionId`; 1 débito |
+| Saldo 100.00, duas apostas de 80.00 simultâneas (repetido 10 vezes) | sempre 1 `PROCESSED` + 1 `REJECTED` (`INSUFFICIENT_FUNDS`); saldo 20.00; 1 débito |
+| Hot wallet: 100 apostas de 1.00 em paralelo, saldo 50.00 | exatamente 50 processadas, 50 rejeitadas, saldo 0.00 |
+| 15 wallets com 12 operações cada, tudo misturado e simultâneo | todas corretas; wallets diferentes não se bloqueiam |
+| 20 pares REFUND + BET chegando juntos em ordem aleatória | todos resolvidos; saldo volta ao inicial |
+| **3 processos Bun independentes** (pools e ORMs separados) na mesma wallet: 100 apostas distintas de 1.00, saldo 50.00, 10 delas enviadas pelos 3 processos | 50 processadas, 50 rejeitadas, 20 replays, saldo 0.00, version 51 |
+
+| Processo morto com `SIGKILL` no meio da transação (já tinha debitado e gravado, sem COMMIT) | nada do processo morto fica no banco; o lock é solto e a operação que esperava segue |
+| Reinício: nova instância do ORM sobre o mesmo banco | replay continua funcionando (idempotência persistente) e todas as wallets batem com o ledger |
+| Mesma key enviada ao mesmo tempo para 2 wallets diferentes | uma decide; as da outra wallet recebem `IDEMPOTENCY_CONFLICT`; um único débito no total |
+
+Todo teste termina conferindo a invariante final: **saldo da wallet == saldo reconstruído pelo ledger**, e version == número de lançamentos.
+
+**Estabilidade:** as suítes de concorrência rodaram 5 vezes seguidas sem nenhuma falha.
+
+**Teste de propriedade** (`test/unit/domain/wagering/wager-processor.test.ts`): 25 sementes × 200 operações aleatórias (apostas, prêmios, estornos com valor certo ou errado, referências inexistentes, reversões repetidas), conferindo depois de **cada** passo que o saldo nunca é negativo, bate com o ledger, a version acompanha os lançamentos, rejeições não mexem no saldo e nenhuma referência é revertida duas vezes. O gerador é determinístico: uma falha é reproduzida pela semente.
+
+**Contraprova.** Com o `FOR UPDATE` desligado de propósito, 4 dos 5 testes de concorrência falham. Mesmo assim, nenhum saldo foi corrompido: a escrita condicionada à version recusou as gravações concorrentes, que viraram `TRANSIENT_FAILURE` (`CONCURRENT_UPDATE`). O lock garante que as operações passem; a version garante que, se algo escapar do lock, o dinheiro não fica errado.
 
 ## 7. Idempotência
 
-**Status:** decidido; implementação planejada.
+**Status:** implementado e testado.
+
+Fluxo em `ProcessWagerTransactionUseCase`, numa transação SQL:
+
+1. valida o formato e calcula o `payloadHash` **antes** de abrir transação: payload inválido nunca toca o banco;
+2. trava a wallet (`FOR UPDATE`);
+3. **só depois do lock** procura a transação pela `Idempotency-Key` (e por provider + id externo). Como requisições da mesma wallet passam uma por vez, a repetida sempre enxerga a original já gravada;
+4. mesma key e mesmo hash → replay com o resultado original; hash diferente, ou mesmo id externo com outra key → `IDEMPOTENCY_CONFLICT`;
+5. se a mesma key chegar ao mesmo tempo para wallets **diferentes** (o lock por wallet não serializa esse caso), a `UNIQUE` do banco recusa a segunda, e o caso de uso relê e devolve replay ou conflito.
+
+**Replay devolve o saldo daquele momento.** A coluna `observed_balance` (segunda migration) guarda o saldo da wallet quando a transação foi decidida, inclusive para rejeições e LOSS, que não geram lançamento. Uma aposta rejeitada por falta de saldo continua rejeitada no replay, mesmo que o jogador tenha recebido saldo depois.
 
 A garantia é a constraint `UNIQUE (idempotency_key)` no banco, não cache em memória.
 
@@ -285,7 +340,11 @@ Se o processo publicar e morrer antes de marcar `published_at`, o evento sai de 
 
 ## 10. Status da transação e referências fora de ordem
 
-**Status:** transições implementadas e testadas no domínio; worker agendado planejado.
+**Status:** transições e resolução implementadas e testadas; o agendamento do worker (backoff, limite) vem com a mensageria.
+
+**Resolução imediata.** Quando uma transação é decidida, o caso de uso procura, na mesma transação SQL, as operações da mesma wallet em `PENDING_REFERENCE` que esperavam por ela e as resolve na hora. Na prática, um ROLLBACK que chegou antes da BET é aplicado assim que a BET chega, sem esperar o worker.
+
+**Worker** (`ResolvePendingTransactionUseCase`): trava a wallet, relê a transação depois do lock (outra instância pode ter resolvido) e tenta de novo; com `giveUp`, rejeita com `REFERENCE_NOT_FOUND`.
 
 ![Status da transação](docs/diagrams/05-status-transacao.svg)
 
@@ -330,6 +389,7 @@ Taxonomia de `failureCode` (implementada em `src/domain/wagering/failure-code.ts
 | `ALREADY_REVERSED` | a referência já foi revertida | desistir: já foi feito |
 | `CURRENCY_MISMATCH` | moeda diferente da wallet | corrigir o payload |
 | `WALLET_MISMATCH` | `playerId` não é dono da wallet | corrigir o payload |
+| `BALANCE_LIMIT_EXCEEDED` | crédito levaria o saldo além de 999999999999999999.99 (limite de `numeric(20,2)`) | tratar manualmente |
 | `PERMANENT_INFRASTRUCTURE_ERROR` | erro permanente (status `FAILED`) | investigar |
 
 ## 12. Garantias no schema
@@ -371,6 +431,9 @@ Migrations versionadas e reversíveis (`up` e `down`) pelo MikroORM, aplicadas p
 | `test/integration/persistence/migrations.test.ts` | `up` cria tudo; `up` de novo não faz nada; `down` remove tudo; `up` de novo recria |
 | `test/integration/persistence/constraints.test.ts` | cada garantia acima, tentando quebrá-la direto no SQL e conferindo que a constraint certa recusa |
 | `test/integration/persistence/repositories.test.ts` | ida e volta registro ⇄ domínio, escrita condicionada, paginação, saldo reconstruído e o lock: a segunda transação espera a primeira e lê o saldo já atualizado; wallets diferentes não se bloqueiam |
+| `test/integration/application/use-cases.test.ts` | criação de wallet (inclusive 10 simultâneas para o mesmo jogador), replay, conflito, validação, timeout de lock, referências fora de ordem, reversões |
+| `test/integration/application/concurrency.test.ts` e `multi-process.test.ts` | cenários da seção 6.1 |
+| `test/integration/application/failures.test.ts` | processo morto, reinício, brechas da seção 15, casos de borda de referência, corrida de key entre wallets |
 
 ## 13. Execução local (Docker)
 
@@ -422,7 +485,21 @@ Autenticação não pontua no desafio. A proposta é um `AuthGuard` no-op e uma 
 - o guard valida o token e confere que o `providerId` do corpo é o mesmo do token, para um provedor não enviar operações em nome de outro;
 - health checks ficam abertos; mensagens da fila são canal interno confiável, mas o `providerId` delas passa pelas mesmas validações de domínio.
 
-## 15. Limitações conhecidas
+## 15. Revisão de brechas
+
+Depois dos casos de uso, o código foi revisado procurando falhas. Cada brecha encontrada ganhou correção e teste, e a correção principal foi conferida com contraprova (bug reintroduzido → teste falha):
+
+| Brecha | Efeito | Correção |
+|---|---|---|
+| Replay de operação em outra moeda montava o saldo da wallet com a moeda da transação | resposta dizia "100.00 USD" para uma wallet BRL | `observedBalance` lê a moeda da wallet (join) |
+| Crédito perto do limite de `numeric(20,2)` estourava no banco | erro 500 não tratado; o provedor reenviaria para sempre | `Money.exceedsStorageLimit`, `Wallet.canCredit` e `BALANCE_LIMIT_EXCEEDED` |
+| Worker com `giveUp` não encerrava transação cuja referência também estava presa (dois ROLLBACK apontando um para o outro) | pendência eterna | rejeita com `REFERENCE_NOT_PROCESSED` |
+| Identificadores sem limite de tamanho | uma key de 10 MB seria aceita, indexada e repetida | máximo de 255 caracteres, validado antes de tocar o banco |
+| Processo travado com a transação aberta segurava o lock da wallet | wallet bloqueada até a conexão cair | `statement_timeout` e `idle_in_transaction_session_timeout` |
+
+**Comportamento conhecido, não tratado como brecha:** um provedor pode enviar vários `WIN` para a mesma `BET` com ids externos diferentes (rodadas com prêmios múltiplos, como free spins). Cada um credita. A idempotência protege contra a **mesma** operação repetida, não contra operações distintas legítimas.
+
+## 16. Limitações conhecidas
 
 - O nginx resolve as réplicas pelo DNS do Docker; é um balanceador para ambiente local, não para produção.
 - A imagem do LocalStack está fixada em 4.0 (ver seção 3).

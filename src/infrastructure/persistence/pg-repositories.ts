@@ -102,12 +102,12 @@ export class PgWagerTransactionRepository implements WagerTransactionRepository 
     return record ? toWagerTransaction(record) : undefined;
   }
 
-  async insert(transaction: WagerTransaction, at: Date): Promise<void> {
-    await this.em.insert(WagerTransactionSchema, fromWagerTransaction(transaction, at));
+  async insert(transaction: WagerTransaction, at: Date, observedBalance?: Money): Promise<void> {
+    await this.em.insert(WagerTransactionSchema, fromWagerTransaction(transaction, at, observedBalance));
   }
 
-  async saveStatus(transaction: WagerTransaction, at: Date): Promise<void> {
-    const r = fromWagerTransaction(transaction, at);
+  async saveStatus(transaction: WagerTransaction, at: Date, observedBalance?: Money): Promise<void> {
+    const r = fromWagerTransaction(transaction, at, observedBalance);
     const affected = await this.em.nativeUpdate(
       WagerTransactionSchema,
       { id: transaction.id, status: { $in: NON_TERMINAL_STATUSES } },
@@ -117,9 +117,36 @@ export class PgWagerTransactionRepository implements WagerTransactionRepository 
         referenceTransactionId: r.referenceTransactionId,
         processedAt: r.processedAt,
         updatedAt: r.updatedAt,
+        ...(r.observedBalance !== null ? { observedBalance: r.observedBalance } : {}),
       },
     );
     if (affected !== 1) throw new TransactionAlreadyFinalizedError(transaction.id);
+  }
+
+  async observedBalance(transactionId: string): Promise<Money | undefined> {
+    // O saldo observado é da WALLET: usa a moeda dela, não a da transação
+    // (uma operação em USD rejeitada numa wallet BRL observou um saldo em BRL).
+    const [row] = await this.em.execute<Array<{ observed: string | null; currency: string }>>(
+      `select t.observed_balance::text as observed, w.currency
+         from wager_transactions t join wallets w on w.id = t.wallet_id
+        where t.id = ?`,
+      [transactionId],
+    );
+    if (!row || row.observed === null) return undefined;
+    return Money.from({ amount: row.observed, currency: row.currency });
+  }
+
+  async findPendingReferencing(providerId: string, externalTransactionId: string): Promise<WagerTransaction[]> {
+    const records = await this.em.find(
+      WagerTransactionSchema,
+      {
+        providerId,
+        referenceExternalTransactionId: externalTransactionId,
+        status: WagerTransactionStatus.PendingReference,
+      },
+      { orderBy: { createdAt: 'asc', id: 'asc' }, refresh: true },
+    );
+    return records.map(toWagerTransaction);
   }
 
   async isReversed(transactionId: string): Promise<boolean> {
