@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { SendMessageCommand, type SQSClient } from '@aws-sdk/client-sqs';
+import { SendMessageBatchCommand, type SQSClient } from '@aws-sdk/client-sqs';
 import type { UnitOfWork } from '../../../src/application/ports/unit-of-work.ts';
 import { OutboxPublisher } from '../../../src/infrastructure/messaging/outbox-publisher.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
@@ -18,19 +18,35 @@ afterAll(async () => {
   await db.destroy();
 });
 
-/** Cliente SQS que conta os SendMessage por eventId (o FIFO esconderia duplicatas na fila). */
-function countingClient(real: SQSClient, opts: { failFirst?: number } = {}) {
+/**
+ * Cliente SQS que conta os envios por eventId (o FIFO esconderia duplicatas na fila).
+ * `failFirst`: a primeira chamada de lote falha inteira. `rejectIds`: o SQS
+ * recusa só essas entradas do lote (falha parcial), aceitando as outras.
+ */
+function countingClient(real: SQSClient, opts: { failFirst?: number; rejectIds?: Set<string> } = {}) {
   const sends = new Map<string, number>();
   let failuresLeft = opts.failFirst ?? 0;
   const client = {
-    send: (cmd: unknown, o?: unknown) => {
-      if (cmd instanceof SendMessageCommand) {
-        const id = cmd.input.MessageDeduplicationId!;
+    send: async (cmd: unknown, o?: unknown) => {
+      if (cmd instanceof SendMessageBatchCommand) {
         if (failuresLeft > 0) {
           failuresLeft -= 1;
-          return Promise.reject(new Error('sqs unavailable'));
+          throw new Error('sqs unavailable');
         }
-        sends.set(id, (sends.get(id) ?? 0) + 1);
+        const entries = cmd.input.Entries ?? [];
+        const rejected = entries.filter((e) => opts.rejectIds?.has(e.Id!));
+        const accepted = entries.filter((e) => !opts.rejectIds?.has(e.Id!));
+        for (const e of accepted) sends.set(e.MessageDeduplicationId!, (sends.get(e.MessageDeduplicationId!) ?? 0) + 1);
+        const out = accepted.length
+          ? ((await (real.send as (c: unknown, o?: unknown) => Promise<unknown>)(
+              new SendMessageBatchCommand({ ...cmd.input, Entries: accepted }),
+              o,
+            )) as { Successful?: unknown[] })
+          : { Successful: [] };
+        return {
+          ...out,
+          Failed: rejected.map((e) => ({ Id: e.Id, Code: 'InternalError', SenderFault: false, Message: 'rejected' })),
+        };
       }
       return (real.send as (c: unknown, o?: unknown) => Promise<unknown>)(cmd, o);
     },
@@ -181,6 +197,58 @@ describe('Transactional outbox', () => {
     await Bun.sleep(1_100);
     expect(await publisher.publishBatch()).toBe(1);
     expect(await pendingCount()).toBe(0);
+  });
+
+  test('falha parcial do lote: só as entradas recusadas são reagendadas', async () => {
+    const wallet = await newWallet(app, '100.00');
+    await drain(new OutboxPublisher(app.uow, q.sqs, { eventsQueueUrl: q.eventsUrl }));
+    // 3 BETs = 6 eventos num único lote; o SQS recusa 2 deles.
+    for (let i = 0; i < 3; i++) {
+      await app.processWager.execute(command(wallet, 'BET', { amount: '1.00' }), { correlationId: 'corr-partial' });
+    }
+    const ids = (
+      await db.orm.em
+        .fork()
+        .execute<Array<{ id: string }>>(`select id from outbox_messages where payload->>'correlationId' = 'corr-partial' order by id`)
+    ).map((r) => r.id);
+    expect(ids).toHaveLength(6);
+    const rejected = new Set(ids.slice(0, 2));
+    const partial = countingClient(q.sqs, { rejectIds: rejected });
+    await new OutboxPublisher(app.uow, partial.client, { eventsQueueUrl: q.eventsUrl }).publishBatch();
+
+    const rows = await db.orm.em
+      .fork()
+      .execute<Array<{ id: string; attempts: number; published: boolean }>>(
+        `select id, attempts, published_at is not null as published from outbox_messages where payload->>'correlationId' = 'corr-partial'`,
+      );
+    for (const row of rows) {
+      if (rejected.has(row.id)) expect(row).toMatchObject({ attempts: 1, published: false });
+      else expect(row).toMatchObject({ attempts: 0, published: true });
+    }
+    expect(partial.sends.size).toBe(4);
+
+    // Vencido o backoff, as recusadas são publicadas na próxima rodada.
+    await Bun.sleep(1_100);
+    await drain(new OutboxPublisher(app.uow, q.sqs, { eventsQueueUrl: q.eventsUrl }));
+    expect(await pendingCount()).toBe(0);
+  });
+
+  test('lote grande: 250 eventos publicados em poucas chamadas', async () => {
+    const wallet = await newWallet(app, '1000.00');
+    await drain(new OutboxPublisher(app.uow, q.sqs, { eventsQueueUrl: q.eventsUrl }));
+    await Promise.all(Array.from({ length: 125 }, () => app.processWager.execute(command(wallet, 'BET', { amount: '1.00' }))));
+    expect(await pendingCount()).toBe(250);
+    let calls = 0;
+    const counting = {
+      send: (cmd: unknown, o?: unknown) => {
+        if (cmd instanceof SendMessageBatchCommand) calls += 1;
+        return (q.sqs.send as (c: unknown, o?: unknown) => Promise<unknown>)(cmd, o);
+      },
+    } as unknown as SQSClient;
+    await drain(new OutboxPublisher(app.uow, counting, { eventsQueueUrl: q.eventsUrl }));
+    expect(await pendingCount()).toBe(0);
+    expect(calls).toBe(25); // 250 / 10 por chamada
+    await receiveAll(q.sqs, q.eventsUrl);
   });
 
   test('outbox lag: quantidade pendente e idade da mais antiga', async () => {

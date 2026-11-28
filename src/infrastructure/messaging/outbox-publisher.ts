@@ -1,7 +1,11 @@
-import { SendMessageCommand, type SQSClient } from '@aws-sdk/client-sqs';
+import { SendMessageBatchCommand, type SQSClient } from '@aws-sdk/client-sqs';
+import type { OutboxMessage } from '../../domain/messaging/outbox-message.ts';
+
+/** Máximo de entradas por SendMessageBatch no SQS. */
+const SQS_BATCH_LIMIT = 10;
 import type { UnitOfWork } from '../../application/ports/unit-of-work.ts';
 import { systemClock, type Clock } from '../../application/ports/unit-of-work.ts';
-import { errorFields, silentLogger, type Logger } from '../observability/logger.ts';
+import { silentLogger, type Logger } from '../observability/logger.ts';
 import { PollingLoop } from './polling-loop.ts';
 import { metrics } from '../observability/metrics.ts';
 
@@ -53,36 +57,60 @@ export class OutboxPublisher {
   async publishBatch(): Promise<number> {
     return this.uow.run(async ({ outbox }) => {
       const now = this.clock();
-      const due = await outbox.claimDue(now, this.options.batchSize ?? 20);
-      let published = 0;
+      const due = await outbox.claimDue(now, this.options.batchSize ?? 100);
+      const publishedNow: OutboxMessage[] = [];
       let failed = 0;
-      for (const message of due) {
+
+      const fail = async (message: OutboxMessage, error: string) => {
+        message.scheduleRetry(this.clock());
+        await outbox.saveRetry(message, error);
+        failed += 1;
+        this.log.warn('outbox publish failed', {
+          eventId: message.id,
+          eventType: message.eventType,
+          attempts: message.attempts,
+          errorMessage: error,
+        });
+      };
+
+      // SendMessageBatch: até 10 mensagens por chamada ao SQS. Os lotes vão em
+      // sequência, na ordem de occurred_at, para preservar a ordem por agregado
+      // dentro deste publisher.
+      for (let i = 0; i < due.length; i += SQS_BATCH_LIMIT) {
+        const chunk = due.slice(i, i + SQS_BATCH_LIMIT);
+        let failedIds = new Map<string, string>();
         try {
-          await this.sqs.send(
-            new SendMessageCommand({
+          const out = await this.sqs.send(
+            new SendMessageBatchCommand({
               QueueUrl: this.options.eventsQueueUrl,
-              MessageBody: JSON.stringify(message.payload),
-              MessageGroupId: message.aggregateId,
-              MessageDeduplicationId: message.id,
-              MessageAttributes: { eventType: { DataType: 'String', StringValue: message.eventType } },
+              Entries: chunk.map((m) => ({
+                Id: m.id,
+                MessageBody: JSON.stringify(m.payload),
+                MessageGroupId: m.aggregateId,
+                MessageDeduplicationId: m.id,
+                MessageAttributes: { eventType: { DataType: 'String', StringValue: m.eventType } },
+              })),
             }),
           );
+          // Falha parcial: o SQS devolve quais entradas não entraram.
+          failedIds = new Map((out.Failed ?? []).map((f) => [f.Id!, `${f.Code}: ${f.Message ?? ''}`]));
+        } catch (err) {
+          failedIds = new Map(chunk.map((m) => [m.id, err instanceof Error ? err.message : String(err)]));
+        }
+        for (const message of chunk) {
+          const error = failedIds.get(message.id);
+          if (error !== undefined) {
+            await fail(message, error);
+            continue;
+          }
           await this.options.afterSend?.(message.id);
           message.markPublished(this.clock());
-          await outbox.markPublished(message);
-          published += 1;
-        } catch (err) {
-          message.scheduleRetry(this.clock());
-          await outbox.saveRetry(message, err instanceof Error ? err.message : String(err));
-          failed += 1;
-          this.log.warn('outbox publish failed', {
-            eventId: message.id,
-            eventType: message.eventType,
-            attempts: message.attempts,
-            ...errorFields(err),
-          });
+          publishedNow.push(message);
         }
       }
+      // Um UPDATE para o lote inteiro, em vez de um por evento.
+      if (publishedNow.length) await outbox.markManyPublished(publishedNow, this.clock());
+      const published = publishedNow.length;
       if (published) {
         metrics.outboxPublished.inc({}, published);
         this.options.observer?.onPublished?.(published);

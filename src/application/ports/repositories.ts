@@ -51,6 +51,8 @@ export interface OutboxRepository {
   /** Mensagens pendentes e vencidas, travadas com FOR UPDATE SKIP LOCKED: cada publisher pega linhas diferentes. */
   claimDue(now: Date, limit: number): Promise<OutboxMessage[]>;
   markPublished(message: OutboxMessage): Promise<void>;
+  /** Marca várias de uma vez (um UPDATE só). */
+  markManyPublished(messages: OutboxMessage[], at: Date): Promise<void>;
   saveRetry(message: OutboxMessage, error: string): Promise<void>;
   /** Pendentes e idade da mais antiga (outbox lag). */
   pendingStats(now: Date): Promise<{ pending: number; oldestAgeMs: number }>;

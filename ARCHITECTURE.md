@@ -351,6 +351,10 @@ Os eventos são classes (`src/domain/messaging/wagering-events.ts`) que estendem
 
 Destino: fila `wager-events.fifo`, criada pelo `sqs-init`, com `MessageGroupId = aggregateId` e `MessageDeduplicationId = eventId`.
 
+**Envio em lote:** cada rodada do publisher reserva até 100 linhas e envia com `SendMessageBatch` (10 por chamada), tratando a falha parcial entrada por entrada: só as recusadas são reagendadas. As publicadas são marcadas com um único `UPDATE`. A primeira versão enviava um evento por chamada, e o teste de carga mostrou o lag chegando a 23 s; com o lote, ficou abaixo de 1 s ([docs/LOAD_TEST.md](docs/LOAD_TEST.md)).
+
+**Ordem:** dentro de um publisher, os lotes saem na ordem de `occurred_at`. Entre réplicas, eventos do mesmo agregado podem sair fora de ordem, porque cada publisher pega linhas diferentes. Quem consome ordena `WalletBalanceChanged` pela `walletVersion`, que é estritamente crescente por carteira.
+
 Eventos de integração são gravados na tabela `outbox_messages` na **mesma transação** da mudança financeira. Um worker publica depois do commit:
 
 - busca pendentes com `FOR UPDATE SKIP LOCKED`, para vários publishers trabalharem em linhas diferentes sem esperar um pelo outro;
@@ -627,4 +631,4 @@ Depois dos casos de uso, o código foi revisado procurando falhas. Cada brecha e
 - **Reversão parcial** está fora de escopo, como define o enunciado: `REFUND` e `ROLLBACK` exigem o valor exato da referência.
 - **nginx** resolve as réplicas pelo DNS do Docker; é um balanceador para o ambiente local, não para produção.
 - **LocalStack fixado em 4.0** (seção 3).
-- **Teste de carga** (diferencial opcional) não foi feito.
+- **Capacidade medida num único notebook** (aplicação, banco, fila e gerador de carga dividindo a mesma CPU): ~265 req/s distribuídas e ~100 req/s numa mesma carteira, sem erros nem divergência. Gargalos e próximos passos em [docs/LOAD_TEST.md](docs/LOAD_TEST.md).

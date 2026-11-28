@@ -54,6 +54,15 @@ export class PgOutboxRepository implements OutboxRepository {
     );
   }
 
+  async markManyPublished(messages: OutboxMessage[], at: Date): Promise<void> {
+    if (messages.length === 0) return;
+    await this.em.nativeUpdate(
+      OutboxSchema,
+      { id: { $in: messages.map((m) => m.id) }, publishedAt: null },
+      { publishedAt: at },
+    );
+  }
+
   async saveRetry(message: OutboxMessage, error: string): Promise<void> {
     await this.em.nativeUpdate(
       OutboxSchema,

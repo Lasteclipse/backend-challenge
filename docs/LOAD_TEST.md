@@ -1,0 +1,110 @@
+# Teste de carga
+
+```bash
+docker compose up -d --build
+docker compose run --rm tools bun run test:load
+```
+
+Variáveis: `LOAD_CONCURRENCY` (padrão 50), `LOAD_DURATION_S` (30), `HOT_DURATION_S` (15), `LOAD_WALLETS` (200). Script: [`scripts/load-test.ts`](../scripts/load-test.ts).
+
+## Ambiente
+
+| Item | Valor |
+|---|---|
+| Máquina | um único notebook com Windows 11 e Docker Desktop (WSL2) |
+| Recursos visíveis aos containers | 6 CPUs, 15,6 GiB |
+| Aplicação | 3 réplicas atrás do nginx, pool de 10 conexões PostgreSQL por réplica |
+| Banco e fila | PostgreSQL 16 e LocalStack 4.0 em containers, sem ajuste de configuração |
+| Gerador de carga | container na mesma rede Docker, **na mesma máquina** |
+
+Tudo divide a mesma CPU, inclusive o gerador de carga. Os números servem para comparar versões e achar gargalos, **não** como capacidade de produção: em servidores separados, com banco dedicado, o teto seria outro.
+
+## Metodologia
+
+- **Usuários virtuais em loop fechado:** cada um manda a próxima requisição assim que recebe a resposta. Com o sistema saturado, a latência cresce em vez de o throughput cair.
+- **Cenário A, distribuído:** 200 carteiras com saldo alto e uma mistura de operações: 75% BET nova (1.00), 15% WIN nova (1.50) e 10% **reenvio** de uma BET já enviada, com a mesma `Idempotency-Key` e o mesmo corpo, para exercitar o replay sob carga.
+- **Cenário B, hot wallet:** todos os usuários fazendo BET na **mesma** carteira, o pior caso para o lock por wallet.
+- **Latência:** medida no cliente, do envio até o fim da resposta.
+- **Conflitos e espera de lock:** o script consulta o `/metrics` de **cada réplica** diretamente (pelo DNS do Docker; o nginx alternaria entre elas) antes e depois de cada cenário, e soma a diferença. A espera de lock vem do histograma `wallet_lock_wait_seconds`, e o percentil é o limite superior do bucket.
+- **Outbox lag:** amostrado a cada 500 ms durante a carga (`outbox_lag_seconds` e `outbox_pending_messages`). Depois da carga, mede quanto tempo a outbox leva para esvaziar.
+- **Correção:** no fim, `POST /reconciliation` em **todas** as carteiras usadas. Um teste de carga que não confere o saldo não prova nada.
+
+## Resultados
+
+### Rodada 1: publisher enviando um evento por chamada (versão original)
+
+50 usuários virtuais.
+
+| Métrica | A. distribuído | B. hot wallet |
+|---|---|---|
+| Throughput | 198,2 req/s | 68,8 req/s |
+| Latência p50 / p95 / p99 | 215 / 504 / 660 ms | 721 / 1.445 / 1.908 ms |
+| Taxa de erro | 0% | 0% |
+| Conflitos de concorrência | 0 | 0 |
+| Espera pelo lock p95 | ≤ 100 ms | ≤ 1.000 ms |
+| **Outbox: pendentes no pico** | **8.690** | 86 |
+| **Outbox lag máximo** | **23,6 s** | 0,55 s |
+| **Outbox: tempo para esvaziar** | **29 s** | 0,3 s |
+| Carteiras consistentes | 201/201 | |
+
+**Achado:** a outbox não acompanhava. O cenário A gera cerca de 400 eventos/s (cada BET ou WIN gera `Processed` + `BalanceChanged`), e o publisher mandava um `SendMessage` e um `UPDATE` por evento, em sequência. O lag chegou a 23 s e só esvaziou 29 s depois do fim da carga.
+
+**Correção:** `SendMessageBatch` (10 eventos por chamada ao SQS, com tratamento de falha parcial por entrada), lote de 100 linhas por transação e um único `UPDATE` para marcar o lote inteiro como publicado. Dois testes de integração novos cobrem a falha parcial do lote e o envio de 250 eventos em 25 chamadas.
+
+### Rodada 2: publisher em lote
+
+50 usuários virtuais, mesmas condições.
+
+| Métrica | A. distribuído | B. hot wallet |
+|---|---|---|
+| Requisições | 8.042 em 30,2 s | 1.548 em 16,0 s |
+| Throughput | **266,6 req/s** | **96,6 req/s** |
+| Latência p50 / p95 / p99 | 182 / 342 / 418 ms | 411 / 1.256 / 1.921 ms |
+| Latência máxima | 627 ms | 2.218 ms |
+| Taxa de erro (5xx ou rede) | 0% | 0% |
+| Replays de idempotência | 838 | — |
+| Conflitos de concorrência (lock timeout, deadlock, version) | 0 | 0 |
+| Espera pelo lock p95 / p99 | ≤ 50 / ≤ 100 ms | ≤ 1.000 / ≤ 2.500 ms |
+| Outbox: pendentes no pico | **218** | 32 |
+| Outbox lag p95 / máximo | **0,44 / 0,62 s** | 0,15 / 0,23 s |
+| Outbox: tempo para esvaziar | **0 s** | 0 s |
+| Carteiras consistentes | 201/201 | |
+
+O lag máximo caiu de 23,6 s para 0,6 s. O throughput também subiu (+35% no A, +40% no B), porque o publisher antigo ocupava conexões do banco e CPU que as transações disputavam.
+
+### Rodada 3: estresse com 200 usuários virtuais
+
+Publisher em lote, 4 vezes mais usuários virtuais.
+
+| Métrica | A. distribuído | B. hot wallet |
+|---|---|---|
+| Throughput | 261,7 req/s | 112,7 req/s |
+| Latência p50 / p95 / p99 | 736 / 1.128 / 1.439 ms | 1.755 / 2.061 / 2.201 ms |
+| Taxa de erro | 0% | 0% |
+| Conflitos de concorrência | 0 | 0 |
+| Espera pelo lock p95 | ≤ 100 ms | ≤ 500 ms |
+| Outbox: pendentes no pico | 2.842 | 1.040 |
+| Outbox lag máximo | 5,6 s | 4,8 s |
+| Outbox: tempo para esvaziar | 1,2 s | 0 s |
+| Carteiras consistentes | 201/201 | |
+
+## Análise
+
+**Correção sob carga.** Nas três rodadas, cerca de 25 mil operações, todas as 201 carteiras reconciliaram com o ledger, sem nenhum erro 5xx e sem nenhum conflito de concorrência. Os reenvios (2.200 no total) foram todos respondidos como replay, sem débito duplicado.
+
+**O sistema satura sem quebrar.** De 50 para 200 usuários, o throughput do cenário A fica igual (~262 req/s) e só a latência cresce, como prevê a lei de Little: 200 usuários ÷ 262 req/s ≈ 0,76 s, que é o p50 medido. Não há queda de throughput nem erros, só fila.
+
+**O gargalo é o pool de conexões e a CPU, não o lock.** No cenário distribuído, a espera pelo lock fica em p95 ≤ 100 ms mesmo com 200 usuários. Cada transação faz cerca de 12 idas e voltas ao banco (`SET LOCAL` ×3, `FOR UPDATE`, consultas de idempotência e referência, INSERT da transação, UPDATE do saldo, INSERT do lançamento, INSERTs da outbox, busca de pendentes que dependem desta) e ocupa uma das 30 conexões (3 réplicas × 10) durante esse tempo. Com banco e aplicação dividindo a mesma CPU, esse é o teto.
+
+**Hot wallet: o custo previsto do lock por carteira.** Uma carteira só processa uma operação por vez. Com ~10 ms de transação, o teto é ~100 operações/s nessa carteira, o que bate com os 97–113 req/s medidos. É a troca documentada na seção 6 do [ARCHITECTURE.md](../ARCHITECTURE.md): correção simples de provar, em troca de serializar a mesma carteira. Para um jogador real, que manda apostas em sequência, é irrelevante. Para uma carteira compartilhada com centenas de operações por segundo, o caminho seria particionar o saldo.
+
+**Por que a hot wallet não chegou ao timeout de lock (5 s).** O pool de conexões limita quantas requisições disputam o lock ao mesmo tempo (no máximo ~30). As demais esperam por uma conexão, **antes** de abrir a transação, e não seguram lock nenhum. Por isso a espera pelo lock (p95 ≤ 0,5–1 s) fica bem abaixo da latência total (p50 1,7 s com 200 usuários). O pool funciona como um limitador natural da fila no lock.
+
+**Outbox sob saturação.** Com 200 usuários, o lag máximo sobe para ~5 s, porque o publisher divide banco e CPU com as transações, mas a outbox esvazia em 1,2 s depois da carga. Os eventos atrasam alguns segundos sob estresse, mas não se acumulam sem limite.
+
+## Próximos passos, se a carga real exigir
+
+1. **Menos idas e voltas por transação:** juntar os três `SET LOCAL` num só comando e as duas consultas de idempotência numa só (por key **ou** id externo). Ganho direto em latência e throughput.
+2. **Pool por réplica dimensionado com o banco:** medir com 20 a 30 conexões por réplica, observando `wallet_lock_wait_seconds` e a CPU do PostgreSQL.
+3. **Publisher dedicado:** separar o publisher da outbox das réplicas que atendem tráfego, ou dar a ele um pool próprio, para o lag não crescer quando a API satura.
+4. **Hot wallets:** se aparecerem carteiras compartilhadas de alto volume, particionar o saldo em sub-carteiras.

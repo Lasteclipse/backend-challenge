@@ -4,6 +4,7 @@ Serviço que processa transações de apostas (`BET`, `WIN`, `LOSS`, `REFUND`, `
 
 - Enunciado do desafio: [`docs/CHALLENGE.md`](docs/CHALLENGE.md)
 - Decisões, trade-offs e provas de cada garantia: [`ARCHITECTURE.md`](ARCHITECTURE.md)
+- Teste de carga: [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md)
 
 ![Visão geral](docs/diagrams/01-visao-geral.svg)
 
@@ -176,6 +177,16 @@ O que os testes provam, em resumo (detalhes em [`ARCHITECTURE.md`](ARCHITECTURE.
 
 Todo teste termina conferindo a invariante final: **saldo da carteira == saldo reconstruído pelo ledger**.
 
+### Teste de carga
+
+Com a stack no ar:
+
+```bash
+docker compose run --rm tools bun run test:load
+```
+
+Mede throughput, latência p50/p95/p99, taxa de erro, conflitos de concorrência, espera de lock e outbox lag, em dois cenários (muitas carteiras e uma carteira disputada), e no fim reconcilia todas as carteiras usadas. Ambiente, metodologia, resultados das rodadas e análise: [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md).
+
 ## Estrutura
 
 ```text
@@ -187,11 +198,11 @@ src/
     messaging/       consumer SQS, publisher da outbox, worker de pendências
     observability/   logger JSON e métricas
   interfaces/http/   controllers, leitura do corpo, filtro de erros, guard de autenticação
-scripts/             migrate.ts e init-sqs.ts (containers one-shot)
+scripts/             migrate.ts e init-sqs.ts (containers one-shot); load-test.ts
 test/
   unit/              sem banco
   integration/       PostgreSQL e LocalStack reais
-docs/                enunciado e diagramas
+docs/                enunciado, diagramas e resultados do teste de carga
 ```
 
 ## Configuração
