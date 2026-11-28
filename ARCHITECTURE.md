@@ -72,7 +72,7 @@ Quando a resposta não chega (timeout, `503`), o provedor reenvia a mesma requis
 
 **LocalStack fixado em 4.0.** Versões mais novas da imagem podem exigir token de conta. Se isso virar problema, a troca para o MiniStack é só mudar a imagem: as filas são criadas por um script TypeScript com o SDK da AWS (`scripts/init-sqs.ts`), e não por recurso específico do LocalStack.
 
-**Mapeamento do `Money`** (planejado): valor em `numeric(20,2)` e moeda em `char(3)`, em colunas separadas. Na leitura, a string do driver vira `Money` pela factory; o domínio nunca vê `number`.
+**Mapeamento do `Money`** (planejado): valor em `numeric(20,2)` e moeda em `char(3)`, em colunas separadas. O driver do PostgreSQL devolve `numeric` como string (`"975.00"`), que vai direto para `Money.from`; o domínio nunca vê `number`. O limite de 18 dígitos inteiros do `Money` acompanha essa coluna.
 
 ## 4. Camadas
 
@@ -89,7 +89,47 @@ O domínio não importa NestJS, MikroORM nem AWS. A aplicação depende de porta
 
 ## 5. Modelo de domínio
 
-**Status:** planejado (próximo passo).
+**Status:** implementado e testado (169 testes de unidade). `InboxMessage`, `OutboxMessage` e os eventos de integração vêm junto com a mensageria.
+
+| Arquivo | Conteúdo |
+|---|---|
+| `src/domain/shared/money.ts` | `Money` |
+| `src/domain/shared/domain-error.ts` | erros de domínio com `code` estável |
+| `src/domain/shared/id.ts` | gerador de UUIDv7 |
+| `src/domain/wallet/wallet.ts` | `Wallet` (aggregate root) |
+| `src/domain/wallet/wallet-ledger-entry.ts` | `WalletLedgerEntry`, `LedgerDirection` |
+| `src/domain/wagering/wager-transaction.ts` | `WagerTransaction`, tipos e status |
+| `src/domain/wagering/wager-processor.ts` | regras de BET, WIN, LOSS, REFUND e ROLLBACK |
+| `src/domain/wagering/failure-code.ts` | taxonomia de `FailureCode` |
+| `src/domain/wagering/payload-hash.ts` | JSON canônico e `payloadHash` |
+| `src/domain/wagering/idempotency.ts` | decisão nova / replay / conflito |
+
+### 5.1 Money
+
+Implementado em `src/domain/shared/money.ts`, testes em `test/unit/domain/shared/money.test.ts`.
+
+**Representação interna: centavos em `bigint`.** Com a escala fixa de 2 casas, toda a aritmética do sistema é soma e subtração de inteiros. `bigint` é exato, não passa por `number` em nenhum momento e dispensa biblioteca decimal. Uma biblioteca como `decimal.js` só valeria a pena se houvesse divisão, multiplicação por taxa ou mudança de escala, e nada disso está no escopo.
+
+**Contrato de entrada estrito.** `Money.from` aceita apenas strings no formato `^(0|[1-9]\d{0,17})\.\d{2}$`:
+
+| Entrada | Resultado | Motivo |
+|---|---|---|
+| `"25.00"`, `"0.50"` | aceita | formato do contrato |
+| `"25"`, `"25.5"` | rejeita | escala fixa de 2 casas: o provedor precisa mandar exatamente 2 |
+| `"10.123"`, `"10.125"` | rejeita | nada é arredondado; arredondar dinheiro silenciosamente esconde erro do provedor |
+| `"-25.00"`, `"+25.00"` | rejeita | valores de entrada não podem ser negativos |
+| `"1e5"`, `"NaN"`, `"Infinity"`, `""` | rejeita | exigência do desafio |
+| `"025.00"`, `"25,00"`, `"1,000.00"`, `" 25.00 "` | rejeita | uma única forma canônica por valor |
+| `25` (number) | rejeita | dinheiro nunca chega como `number` |
+| mais de 18 dígitos inteiros | rejeita | não cabe em `numeric(20,2)` |
+
+**Moeda:** três letras maiúsculas (ISO-4217). `add`, `subtract` e `isLessThan` entre moedas diferentes lançam `CurrencyMismatchError` (código `CURRENCY_MISMATCH`). `equals` entre moedas diferentes devolve `false` em vez de lançar: dois valores em moedas diferentes simplesmente não são iguais.
+
+**Valores negativos internos.** `subtract` e `negate` podem produzir negativos (necessários para calcular a direção de um `ROLLBACK`, por exemplo). Eles serializam com sinal (`"-60.00"`). A regra de saldo não negativo fica na `Wallet` e no `CHECK` do banco, não no `Money`.
+
+**Erros de domínio:** todos estendem `DomainError` e carregam um `code` estável (`INVALID_MONEY`, `INVALID_CURRENCY`, `CURRENCY_MISMATCH`), que as camadas de fora traduzem em HTTP ou ação na fila.
+
+### 5.2 Demais classes
 
 Todas as classes têm construtor privado e factories estáticas:
 
@@ -98,7 +138,6 @@ Todas as classes têm construtor privado e factories estáticas:
 
 | Classe | Papel |
 |---|---|
-| `Money` | decimal exato com 2 casas e moeda; imutável; rejeita `NaN`, `Infinity`, notação científica, string vazia, mais de 2 casas e negativos na entrada; operar moedas diferentes é erro |
 | `Wallet` | saldo privado, só muda por `debit` e `credit`, que devolvem o lançamento do ledger; saldo nunca negativo; `version` começa em 1 e sobe a cada mudança |
 | `WagerTransaction` | operação do provedor com status; terminais não mudam; REFUND e ROLLBACK exigem referência |
 | `WalletLedgerEntry` | lançamento sem nenhum método de mudança; a factory confere `antes ± valor = depois` |
@@ -115,7 +154,40 @@ Regras das operações:
 | `ROLLBACK` | inverso da referência | 1 invertido | de `BET`, `WIN` ou `REFUND` processada, uma vez |
 | `OPENING` | crédito | 1 `CREDIT` | interno; saldo inicial na criação da wallet |
 
-A referência é resolvida por `(providerId, referenceExternalTransactionId)` e precisa ter o mesmo provider, player, wallet, moeda, rodada e valor.
+A referência é resolvida por `(providerId, referenceExternalTransactionId)` e precisa ter o mesmo provider, player, wallet, moeda e rodada; para `REFUND` e `ROLLBACK`, também o mesmo valor.
+
+### 5.3 Onde ficam as regras: `applyWagerTransaction`
+
+As regras de negócio por tipo de operação ficam numa função de domínio pura, `applyWagerTransaction`, usada tanto pela API quanto pela fila. Ela recebe a transação, a wallet já travada, a referência (se encontrada) e se a referência já foi revertida. Ela muda o status da transação e, quando é o caso, o saldo da wallet. A busca da referência e a checagem "já revertida" ficam no caso de uso, porque dependem do banco.
+
+Ordem fixa das verificações, cada uma com seu código:
+
+| # | Verificação | Se falhar |
+|---|---|---|
+| 1 | transação ainda não terminal; wallet é a da transação | erro de programação (nunca reaplica uma transação processada) |
+| 2 | `playerId` é o dono da wallet | `WALLET_MISMATCH` |
+| 3 | moeda da operação = moeda da wallet | `CURRENCY_MISMATCH` |
+| 4 | referência existe e já terminou | se ausente ou ainda `PENDING`: `PENDING_REFERENCE` (aguarda) |
+| 5 | referência foi `PROCESSED` | `REFERENCE_NOT_PROCESSED` |
+| 6 | tipo de referência permitido | `REFERENCE_KIND_NOT_ALLOWED` |
+| 7 | mesmo provider, jogador, wallet, rodada e moeda | `REFERENCE_MISMATCH` |
+| 8 | REFUND/ROLLBACK: mesmo valor | `AMOUNT_MISMATCH` |
+| 9 | REFUND/ROLLBACK: referência ainda não revertida | `ALREADY_REVERSED` |
+| 10 | débito cabe no saldo | BET: `INSUFFICIENT_FUNDS`; reversão: `REVERSAL_WOULD_OVERDRAW` |
+
+Rejeição nunca toca o saldo nem gera lançamento.
+
+### 5.4 Interpretações adotadas
+
+O enunciado pede que interpretações adicionais sejam documentadas:
+
+- **Uma BET é revertida no máximo uma vez, por qualquer tipo.** A regra 4 do enunciado fala em "pelo mesmo tipo de operação", o que permitiria um `REFUND` e um `ROLLBACK` sobre a mesma BET e creditaria o valor duas vezes. Como isso viola a invariante de não duplicar créditos, adotamos a leitura mais estrita: um `REFUND` ou um `ROLLBACK` já esgota a reversão daquela referência. Um `ROLLBACK` de um `REFUND` continua permitido, porque reverte outra transação.
+- **`WIN` pode ter valor diferente da `BET`** que referencia: é o prêmio. A igualdade de valor vale só para `REFUND` e `ROLLBACK`.
+- **`LOSS` aceita valor zero** e também o valor da aposta. Ele nunca move saldo, então o valor é informativo. As demais operações exigem valor positivo.
+- **`WIN` e `LOSS` aceitam referência opcional** à `BET` da rodada. Se informada e ainda ausente, também entram em `PENDING_REFERENCE`. `BET` não aceita referência.
+- **Referência que existe mas ainda está `PENDING` ou `PENDING_REFERENCE`** faz a transação aguardar, em vez de rejeitar: a referência ainda pode ser processada.
+- **`OPENING`** é criado só pela factory `WagerTransaction.opening`, com provider `internal`; `create` recusa esse tipo, então ele não entra pela API nem pela fila.
+- **Wallet sem saldo inicial** não gera transação `OPENING` nem lançamento.
 
 ## 6. Concorrência
 
@@ -205,11 +277,19 @@ Se o processo publicar e morrer antes de marcar `published_at`, o evento sai de 
 
 ## 10. Status da transação e referências fora de ordem
 
-**Status:** planejado.
+**Status:** transições implementadas e testadas no domínio; worker agendado planejado.
 
 ![Status da transação](docs/diagrams/05-status-transacao.svg)
 
-`PROCESSED`, `REJECTED` e `FAILED` são terminais. Tentar mudar um estado terminal é erro de programação (`InvalidTransactionStateError`), não caminho de negócio.
+Transições válidas:
+
+| De | Para |
+|---|---|
+| `PENDING` | `PENDING_REFERENCE`, `PROCESSED`, `REJECTED`, `FAILED` |
+| `PENDING_REFERENCE` | `PROCESSED`, `REJECTED`, `FAILED` |
+| `PROCESSED`, `REJECTED`, `FAILED` | nenhuma (terminais) |
+
+Tentar sair de um estado terminal é erro de programação (`InvalidTransactionStateError`), não caminho de negócio. Uma nova tentativa sobre uma transação que já está em `PENDING_REFERENCE` e continua sem referência não muda o status.
 
 Um `REFUND` ou `ROLLBACK` cuja referência ainda não existe fica em `PENDING_REFERENCE`. Um worker agendado tenta de novo com backoff exponencial. Esgotado o limite, vira `REJECTED` com `REFERENCE_NOT_FOUND` e o evento correspondente é publicado.
 
@@ -228,7 +308,21 @@ Um `REFUND` ou `ROLLBACK` cuja referência ainda não existe fica em `PENDING_RE
 | Regra de negócio | `422` | ack | não; o resultado é final |
 | Falha transitória | `503` | sem ack | sim, com a mesma key |
 
-`failureCode` iniciais (taxonomia completa vem com o domínio): `INSUFFICIENT_FUNDS`, `REVERSAL_WOULD_OVERDRAW` (estorno que deixaria saldo negativo, caso distinto de aposta sem saldo), `REFERENCE_NOT_FOUND`, `REFERENCE_MISMATCH`, `ALREADY_REVERSED`, `AMOUNT_MISMATCH`, `CURRENCY_MISMATCH`.
+Taxonomia de `failureCode` (implementada em `src/domain/wagering/failure-code.ts`):
+
+| Código | Quando | O provedor deve |
+|---|---|---|
+| `INSUFFICIENT_FUNDS` | BET maior que o saldo | informar o jogador |
+| `REVERSAL_WOULD_OVERDRAW` | ROLLBACK de um crédito deixaria saldo negativo | tratar manualmente; situação operacional diferente de aposta sem saldo |
+| `REFERENCE_NOT_FOUND` | a referência não apareceu dentro do limite de tentativas | conferir se enviou a operação original |
+| `REFERENCE_NOT_PROCESSED` | a referência terminou `REJECTED` ou `FAILED` | desistir: não há o que reverter |
+| `REFERENCE_MISMATCH` | referência de outro jogador, wallet, rodada ou moeda | corrigir o payload |
+| `REFERENCE_KIND_NOT_ALLOWED` | ex.: REFUND de um WIN | corrigir o payload |
+| `AMOUNT_MISMATCH` | valor da reversão diferente do original | corrigir o payload |
+| `ALREADY_REVERSED` | a referência já foi revertida | desistir: já foi feito |
+| `CURRENCY_MISMATCH` | moeda diferente da wallet | corrigir o payload |
+| `WALLET_MISMATCH` | `playerId` não é dono da wallet | corrigir o payload |
+| `PERMANENT_INFRASTRUCTURE_ERROR` | erro permanente (status `FAILED`) | investigar |
 
 ## 12. Garantias no schema
 
@@ -242,7 +336,7 @@ Um `REFUND` ou `ROLLBACK` cuja referência ainda não existe fica em `PENDING_RE
 | No máximo um lançamento por transação e wallet | `UNIQUE (transaction_id, wallet_id)` |
 | Aritmética do lançamento | `CHECK` de `balance_after = balance_before ± amount` |
 | Ledger imutável | trigger que recusa `UPDATE` e `DELETE` |
-| Estorno uma vez só | `UNIQUE` parcial em (referência, tipo) para `REFUND` e `ROLLBACK` |
+| Estorno uma vez só | `UNIQUE` parcial em `reference_transaction_id` para `REFUND` e `ROLLBACK` processados (ver seção 5.4) |
 | Mensagem processada uma vez | chave primária `(consumer_name, message_id)` na inbox |
 | Dinheiro exato | `numeric(20,2)`, nunca float |
 
@@ -262,6 +356,13 @@ Migrations versionadas e reversíveis (`up` e `down`) pelo MikroORM, aplicadas p
 | 4 | `nginx` | porta 3000; distribui o HTTP entre as réplicas |
 
 **Por que 3 réplicas:** o desafio exige correção com três ou mais instâncias. Com uma só, locks e caches em memória parecem funcionar; com três, quebram, o que força as garantias para o banco. Com três também dá para derrubar uma e ainda ter duas disputando. O número muda com `docker compose up -d --scale app=N`.
+
+**Ferramentas sem instalar Bun:** o serviço `tools` (perfil `tools`, não sobe com o `up`) usa a imagem oficial do Bun com o código montado e `node_modules` num volume próprio:
+
+```powershell
+docker compose run --rm tools bun test
+docker compose run --rm tools bun run typecheck
+```
 
 **Health checks:** `/health/live` só confirma que o processo responde; `/health/ready` confere PostgreSQL e SQS e responde `503` quando um deles cai.
 
