@@ -10,6 +10,7 @@ import { T0, brl, usd } from '../fixtures.ts';
 const base = (over: Partial<CreateLedgerEntryProps> = {}): CreateLedgerEntryProps => ({
   walletId: 'w-1',
   transactionId: 't-1',
+  walletVersion: 2,
   direction: LedgerDirection.Debit,
   money: brl('25.00'),
   balanceBefore: brl('100.00'),
@@ -41,6 +42,8 @@ describe('WalletLedgerEntry.create', () => {
     ['saldo depois negativo', { money: brl('150.00'), balanceAfter: brl('100.00').subtract(brl('150.00')) }],
     ['moeda do valor diferente', { money: usd('25.00') }],
     ['moeda do saldo diferente', { balanceAfter: usd('75.00') }],
+    ['walletVersion zero', { walletVersion: 0 }],
+    ['walletVersion fracionária', { walletVersion: 1.5 }],
   ])('rejeita %s', (_, over) => {
     expect(() => WalletLedgerEntry.create(base(over as Partial<CreateLedgerEntryProps>))).toThrow(
       InvalidLedgerEntryError,
@@ -64,6 +67,7 @@ describe('WalletLedgerEntry: imutabilidade estrutural', () => {
       id: 'e-1',
       walletId: 'w-1',
       transactionId: 't-1',
+      walletVersion: 2,
       direction: LedgerDirection.Debit,
       money: brl('25.00'),
       balanceBefore: brl('100.00'),

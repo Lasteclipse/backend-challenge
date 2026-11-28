@@ -16,6 +16,8 @@ export interface CreateLedgerEntryProps {
   id?: string;
   walletId: string;
   transactionId: string;
+  /** Versão da wallet produzida por este lançamento (abertura = 1). */
+  walletVersion: number;
   direction: LedgerDirection;
   money: Money;
   balanceBefore: Money;
@@ -27,6 +29,7 @@ export interface LedgerEntryState {
   id: string;
   walletId: string;
   transactionId: string;
+  walletVersion: number;
   direction: LedgerDirection;
   money: Money;
   balanceBefore: Money;
@@ -43,6 +46,8 @@ export class WalletLedgerEntry {
     public readonly id: string,
     public readonly walletId: string,
     public readonly transactionId: string,
+    /** Liga o lançamento à mudança de saldo que ele registra: um por versão. */
+    public readonly walletVersion: number,
     public readonly direction: LedgerDirection,
     public readonly money: Money,
     public readonly balanceBefore: Money,
@@ -60,6 +65,9 @@ export class WalletLedgerEntry {
   static create(props: CreateLedgerEntryProps): WalletLedgerEntry {
     requireNonEmpty(props.walletId, 'walletId');
     requireNonEmpty(props.transactionId, 'transactionId');
+    if (!Number.isInteger(props.walletVersion) || props.walletVersion < 1) {
+      throw new InvalidLedgerEntryError(`walletVersion must be an integer >= 1, got ${props.walletVersion}`);
+    }
     if (props.direction !== LedgerDirection.Debit && props.direction !== LedgerDirection.Credit) {
       throw new InvalidLedgerEntryError(`unknown direction "${String(props.direction)}"`);
     }
@@ -82,6 +90,7 @@ export class WalletLedgerEntry {
       props.id ?? newId(props.at.getTime()),
       props.walletId,
       props.transactionId,
+      props.walletVersion,
       props.direction,
       props.money,
       props.balanceBefore,
@@ -96,6 +105,7 @@ export class WalletLedgerEntry {
       state.id,
       state.walletId,
       state.transactionId,
+      state.walletVersion,
       state.direction,
       state.money,
       state.balanceBefore,

@@ -1,0 +1,51 @@
+import type { Money } from '../../domain/shared/money.ts';
+import type { Wallet } from '../../domain/wallet/wallet.ts';
+import type { WalletLedgerEntry } from '../../domain/wallet/wallet-ledger-entry.ts';
+import type { WagerTransaction } from '../../domain/wagering/wager-transaction.ts';
+
+/**
+ * Portas de persistência usadas pelos casos de uso. A aplicação depende só
+ * destas interfaces; a implementação (PostgreSQL via MikroORM) fica na
+ * infraestrutura. Todas operam dentro da transação SQL corrente.
+ */
+
+export interface WalletRepository {
+  /** `forUpdate` trava a linha (SELECT … FOR UPDATE) até o fim da transação. */
+  findById(id: string, options?: { forUpdate?: boolean }): Promise<Wallet | undefined>;
+  findByPlayerAndCurrency(playerId: string, currency: string): Promise<Wallet | undefined>;
+  insert(wallet: Wallet): Promise<void>;
+  /**
+   * Grava saldo e version. Condicionado à version lida (`expectedVersion`):
+   * uma segunda barreira além do lock; se não bater, lança ConcurrentWalletUpdateError.
+   */
+  saveBalance(wallet: Wallet, expectedVersion: number): Promise<void>;
+}
+
+export interface WagerTransactionRepository {
+  findById(id: string): Promise<WagerTransaction | undefined>;
+  findByIdempotencyKey(idempotencyKey: string): Promise<WagerTransaction | undefined>;
+  findByProviderExternalId(providerId: string, externalTransactionId: string): Promise<WagerTransaction | undefined>;
+  insert(transaction: WagerTransaction, at: Date): Promise<void>;
+  /** Grava a mudança de status. Só altera linhas ainda não terminais. */
+  saveStatus(transaction: WagerTransaction, at: Date): Promise<void>;
+  /** A transação já foi revertida por um REFUND ou ROLLBACK processado? */
+  isReversed(transactionId: string): Promise<boolean>;
+}
+
+export interface LedgerPage {
+  entries: WalletLedgerEntry[];
+  /** walletVersion do último lançamento da página, para pedir a próxima; ausente na última página. */
+  nextAfterVersion: number | undefined;
+}
+
+export interface LedgerRepository {
+  insert(entry: WalletLedgerEntry): Promise<void>;
+  /**
+   * Lançamentos na ordem em que aconteceram (walletVersion crescente), a partir
+   * de `afterVersion`, exclusivo. walletVersion é única por wallet e nunca muda,
+   * então o cursor é estável mesmo com novos lançamentos chegando.
+   */
+  listByWallet(walletId: string, options: { afterVersion?: number | undefined; limit: number }): Promise<LedgerPage>;
+  /** Saldo reconstruído pelo ledger (soma dos créditos menos débitos) e quantidade de lançamentos. */
+  reconstructBalance(walletId: string, currency: string): Promise<{ balance: Money; entries: number }>;
+}

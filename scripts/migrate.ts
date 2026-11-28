@@ -1,5 +1,5 @@
 import { MikroORM } from '@mikro-orm/postgresql';
-import ormConfig from '../src/infrastructure/persistence/mikro-orm.config.ts';
+import { ormConfigFromEnv } from '../src/infrastructure/persistence/mikro-orm.config.ts';
 
 const direction = process.argv[2] ?? 'up';
 if (direction !== 'up' && direction !== 'down') {
@@ -7,7 +7,7 @@ if (direction !== 'up' && direction !== 'down') {
   process.exit(2);
 }
 
-const orm = await MikroORM.init(ormConfig);
+const orm = await MikroORM.init(ormConfigFromEnv());
 try {
   const applied = direction === 'up' ? await orm.migrator.up() : await orm.migrator.down();
   console.log(JSON.stringify({ level: 'info', msg: `migrations ${direction}`, count: applied.length, migrations: applied.map((m) => m.name) }));

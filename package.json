@@ -9,7 +9,9 @@
     "migration:up": "bun run scripts/migrate.ts up",
     "migration:down": "bun run scripts/migrate.ts down",
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "test:unit": "bun test test/unit",
+    "test:integration": "bun test test/integration --timeout 30000"
   },
   "dependencies": {
     "@aws-sdk/client-sqs": "^3.1178.0",

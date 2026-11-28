@@ -78,6 +78,7 @@ export class Wallet {
     const openingEntry = WalletLedgerEntry.create({
       walletId: wallet.id,
       transactionId: openingTransactionId,
+      walletVersion: 1,
       direction: LedgerDirection.Credit,
       money: props.initialBalance,
       balanceBefore: Money.zero(wallet.currency),
@@ -140,6 +141,7 @@ export class Wallet {
     const entry = WalletLedgerEntry.create({
       walletId: this.id,
       transactionId,
+      walletVersion: this._version + 1,
       direction,
       money,
       balanceBefore: before,

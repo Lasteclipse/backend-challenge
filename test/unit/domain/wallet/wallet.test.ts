@@ -27,6 +27,7 @@ describe('Wallet.open', () => {
     expect(openingEntry?.balanceBefore.isZero()).toBe(true);
     expect(openingEntry?.balanceAfter.equals(brl('1000.00'))).toBe(true);
     expect(openingEntry?.transactionId).toBe('opening-tx');
+    expect(openingEntry?.walletVersion).toBe(1);
   });
 
   test('saldo inicial zero: sem lançamento, sem exigir transação de abertura', () => {
@@ -133,6 +134,9 @@ describe('Wallet: invariante saldo == ledger', () => {
     }
     expect(wallet.version).toBe(1 + moves.length);
     expect(ledger.every((e) => e.isBalanced())).toBe(true);
+    // Um lançamento por versão, em sequência: abertura = 1, depois 2, 3, ...
+    expect(ledger.map((e) => e.walletVersion)).toEqual(ledger.map((_, i) => i + 1));
+    expect(ledger.at(-1)?.walletVersion).toBe(wallet.version);
     // Encadeamento: o "depois" de cada lançamento é o "antes" do próximo.
     for (let i = 1; i < ledger.length; i++) {
       expect(ledger[i]!.balanceBefore.equals(ledger[i - 1]!.balanceAfter)).toBe(true);

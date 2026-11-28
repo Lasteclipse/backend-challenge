@@ -72,7 +72,15 @@ Quando a resposta não chega (timeout, `503`), o provedor reenvia a mesma requis
 
 **LocalStack fixado em 4.0.** Versões mais novas da imagem podem exigir token de conta. Se isso virar problema, a troca para o MiniStack é só mudar a imagem: as filas são criadas por um script TypeScript com o SDK da AWS (`scripts/init-sqs.ts`), e não por recurso específico do LocalStack.
 
-**Mapeamento do `Money`** (planejado): valor em `numeric(20,2)` e moeda em `char(3)`, em colunas separadas. O driver do PostgreSQL devolve `numeric` como string (`"975.00"`), que vai direto para `Money.from`; o domínio nunca vê `number`. O limite de 18 dígitos inteiros do `Money` acompanha essa coluna.
+**Mapeamento no MikroORM** (implementado): `EntitySchema` em `src/infrastructure/persistence/schemas.ts`, com registros planos e sem decorators, então o domínio não conhece o ORM. Os repositórios (`pg-repositories.ts`) convertem registro ⇄ domínio em `mappers.ts`, sempre lendo com `rehydrate`. A aplicação depende só das interfaces em `src/application/ports/repositories.ts`.
+
+**Estratégia transacional:** cada caso de uso roda em `em.transactional()`; a wallet é lida com `LockMode.PESSIMISTIC_WRITE` (`SELECT … FOR UPDATE`). As escritas são comandos explícitos (`em.insert`, `em.nativeUpdate`) em vez do change tracking do Unit of Work, por três motivos:
+
+- cada escrita financeira fica visível e condicionada: o saldo só grava `WHERE version = <lida>` e o status só muda `WHERE status IN ('PENDING', 'PENDING_REFERENCE')`, uma segunda barreira além do lock;
+- a ordem dos INSERTs segue a ordem das chamadas, que respeita as FKs (wallet → transação → lançamento);
+- linhas append-only (transações, ledger) não precisam de tracking de mudança.
+
+**Mapeamento do `Money`:** valor em `numeric(20,2)` e moeda em `char(3)`, em colunas separadas. O driver do PostgreSQL devolve `numeric` como string (`"975.00"`), que vai direto para `Money.from`; o domínio nunca vê `number`. O limite de 18 dígitos inteiros do `Money` acompanha essa coluna.
 
 ## 4. Camadas
 
@@ -140,7 +148,7 @@ Todas as classes têm construtor privado e factories estáticas:
 |---|---|
 | `Wallet` | saldo privado, só muda por `debit` e `credit`, que devolvem o lançamento do ledger; saldo nunca negativo; `version` começa em 1 e sobe a cada mudança |
 | `WagerTransaction` | operação do provedor com status; terminais não mudam; REFUND e ROLLBACK exigem referência |
-| `WalletLedgerEntry` | lançamento sem nenhum método de mudança; a factory confere `antes ± valor = depois` |
+| `WalletLedgerEntry` | lançamento sem nenhum método de mudança; a factory confere `antes ± valor = depois`; guarda a `walletVersion` que produziu (seção 12) |
 | `InboxMessage`, `OutboxMessage` | registro de mensagem recebida e de evento a publicar |
 
 Regras das operações:
@@ -326,21 +334,43 @@ Taxonomia de `failureCode` (implementada em `src/domain/wagering/failure-code.ts
 
 ## 12. Garantias no schema
 
-**Status:** planejado (migrations).
+**Status:** implementado e testado (`src/infrastructure/persistence/migrations/Migration20261128000000_InitialSchema.ts`).
 
 | Garantia | Como o banco aplica |
 |---|---|
-| Saldo nunca negativo | `CHECK (balance >= 0)` |
+| Saldo nunca negativo | `CHECK (balance >= 0)` em `wallets` e nos saldos do ledger |
 | Uma wallet por jogador e moeda | `UNIQUE (player_id, currency)` |
 | Operação não entra duas vezes | `UNIQUE (provider_id, external_transaction_id)` e `UNIQUE (idempotency_key)` |
 | No máximo um lançamento por transação e wallet | `UNIQUE (transaction_id, wallet_id)` |
-| Aritmética do lançamento | `CHECK` de `balance_after = balance_before ± amount` |
-| Ledger imutável | trigger que recusa `UPDATE` e `DELETE` |
-| Estorno uma vez só | `UNIQUE` parcial em `reference_transaction_id` para `REFUND` e `ROLLBACK` processados (ver seção 5.4) |
+| Aritmética do lançamento | `CHECK (balance_after = balance_before ± amount)` |
+| Lançamento na moeda da wallet | FK composta `(wallet_id, currency)` → `wallets (id, currency)` |
+| Ledger imutável | triggers que recusam `UPDATE`, `DELETE` e `TRUNCATE` |
+| **Toda mudança de saldo tem exatamente um lançamento, e vice-versa** | ver abaixo |
+| Estorno uma vez só | `UNIQUE` parcial em `reference_transaction_id` para `REFUND` e `ROLLBACK` processados (seção 5.4) |
+| Estado coerente da transação | `CHECK`: `failure_code` existe só em `REJECTED`/`FAILED`; `processed_at` só em `PROCESSED`; REFUND/ROLLBACK exigem referência; BET não aceita; valor positivo exceto LOSS |
 | Mensagem processada uma vez | chave primária `(consumer_name, message_id)` na inbox |
 | Dinheiro exato | `numeric(20,2)`, nunca float |
 
+**Saldo e ledger ligados pela versão da wallet.** Cada lançamento grava a `wallet_version` que ele produziu (abertura = 1, depois 2, 3...), com `UNIQUE (wallet_id, wallet_version)`. Um *constraint trigger* `DEFERRABLE INITIALLY DEFERRED` na tabela `wallets` roda no `COMMIT` e recusa a transação inteira se:
+
+- a wallet nasce com saldo positivo sem o lançamento de abertura (versão 1, de 0 até o saldo);
+- o saldo muda sem a `version` subir exatamente 1;
+- o saldo muda sem existir o lançamento daquela versão, com `balance_before` = saldo antigo e `balance_after` = saldo novo;
+- a `version` muda sem o saldo mudar.
+
+O trigger é deferred porque, dentro da transação, a wallet é atualizada antes do lançamento ser inserido: a verificação precisa esperar as duas escritas.
+
+**Paginação do ledger** usa a `wallet_version` como cursor: ela é única, nunca muda e segue a ordem exata dos lançamentos, então a página é estável mesmo com lançamentos novos chegando. A primeira versão usava o id (UUIDv7) e falhou no teste: dois lançamentos no mesmo milissegundo saíam fora de ordem.
+
 Migrations versionadas e reversíveis (`up` e `down`) pelo MikroORM, aplicadas pelo container `migrate` antes das réplicas subirem.
+
+**Testes de integração** (PostgreSQL real, banco descartável por arquivo de teste):
+
+| Arquivo | O que prova |
+|---|---|
+| `test/integration/persistence/migrations.test.ts` | `up` cria tudo; `up` de novo não faz nada; `down` remove tudo; `up` de novo recria |
+| `test/integration/persistence/constraints.test.ts` | cada garantia acima, tentando quebrá-la direto no SQL e conferindo que a constraint certa recusa |
+| `test/integration/persistence/repositories.test.ts` | ida e volta registro ⇄ domínio, escrita condicionada, paginação, saldo reconstruído e o lock: a segunda transação espera a primeira e lê o saldo já atualizado; wallets diferentes não se bloqueiam |
 
 ## 13. Execução local (Docker)
 
@@ -360,9 +390,13 @@ Migrations versionadas e reversíveis (`up` e `down`) pelo MikroORM, aplicadas p
 **Ferramentas sem instalar Bun:** o serviço `tools` (perfil `tools`, não sobe com o `up`) usa a imagem oficial do Bun com o código montado e `node_modules` num volume próprio:
 
 ```powershell
-docker compose run --rm tools bun test
+docker compose run --rm tools bun run test:unit
+docker compose up -d postgres
+docker compose run --rm tools bun run test:integration
 docker compose run --rm tools bun run typecheck
 ```
+
+Os testes de integração criam um banco próprio por arquivo (`wager_test_*`) no PostgreSQL do compose, aplicam as migrations reais e apagam o banco no fim.
 
 **Health checks:** `/health/live` só confirma que o processo responde; `/health/ready` confere PostgreSQL e SQS e responde `503` quando um deles cai.
 
