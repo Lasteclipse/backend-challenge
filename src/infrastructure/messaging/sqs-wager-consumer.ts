@@ -6,8 +6,9 @@ import {
   type Message,
   type SQSClient,
 } from '@aws-sdk/client-sqs';
-import type { ConsumeWagerMessageUseCase } from '../../application/use-cases/consume-wager-message.ts';
+import type { ConsumeOutcome, ConsumeWagerMessageUseCase } from '../../application/use-cases/consume-wager-message.ts';
 import { errorFields, silentLogger, type Logger } from '../observability/logger.ts';
+import { metrics } from '../observability/metrics.ts';
 
 export interface SqsConsumerOptions {
   queueUrl: string;
@@ -125,7 +126,16 @@ export class SqsWagerConsumer {
     const receiveCount = Number(message.Attributes?.ApproximateReceiveCount ?? '1');
     try {
       const outcome = await this.consume.execute(message.Body ?? '');
-      const fields = { sqsMessageId, receiveCount, outcome: outcome.reason };
+      const fields = {
+        sqsMessageId,
+        receiveCount,
+        outcome: outcome.action === 'dead-letter' ? 'dead-letter' : outcome.reason,
+        messageId: outcome.meta.messageId,
+        correlationId: outcome.meta.messageId,
+        walletId: outcome.meta.walletId,
+        providerId: outcome.meta.providerId,
+      };
+      recordOutcomeMetrics(outcome, performance.now() - started);
 
       if (outcome.action === 'dead-letter') {
         await this.sqs.send(
@@ -140,7 +150,7 @@ export class SqsWagerConsumer {
             },
           }),
         );
-        this.log.warn('message sent to dead-letter queue', { ...fields, code: outcome.code });
+        this.log.warn('message sent to dead-letter queue', { ...fields, code: outcome.code, reason: outcome.reason.slice(0, 200) });
         this.options.observer?.onOutcome?.('dead-letter', performance.now() - started);
       } else {
         if (outcome.reason === 'processed') {
@@ -164,6 +174,8 @@ export class SqsWagerConsumer {
       const max = this.options.transientBackoffMaxSeconds ?? 300;
       const delay = Math.min(base * 2 ** (receiveCount - 1), max);
       this.log.warn('message processing failed, will retry', { sqsMessageId, receiveCount, retryInSeconds: delay, ...errorFields(err) });
+      metrics.sqsMessages.inc({ outcome: 'transient' });
+      metrics.sqsRetries.inc();
       this.options.observer?.onOutcome?.('transient', performance.now() - started);
       await this.changeVisibility(message, delay);
     }
@@ -190,6 +202,22 @@ export class SqsWagerConsumer {
       // Sem a mudança, a mensagem volta sozinha quando o visibility timeout da fila vencer.
       this.log.warn('change visibility failed', { sqsMessageId: message.MessageId, ...errorFields(err) });
     }
+  }
+}
+
+function recordOutcomeMetrics(outcome: ConsumeOutcome, durationMs: number): void {
+  // No dead-letter, `reason` é texto livre: o label usa só o tipo de resultado.
+  metrics.sqsMessages.inc({ outcome: outcome.action === 'dead-letter' ? 'dead-letter' : outcome.reason });
+  if (outcome.action === 'dead-letter') {
+    metrics.sqsDeadLettered.inc({ code: outcome.code });
+    return;
+  }
+  if (outcome.reason === 'duplicate') metrics.inboxDuplicates.inc();
+  if (outcome.reason === 'conflict') metrics.idempotencyConflicts.inc({ channel: 'sqs' });
+  if (outcome.reason === 'processed') {
+    if (outcome.result.idempotentReplay) metrics.idempotentReplays.inc({ channel: 'sqs' });
+    else metrics.transactions.inc({ status: outcome.result.status, channel: 'sqs' });
+    metrics.processing.observe(durationMs / 1000, { channel: 'sqs' });
   }
 }
 

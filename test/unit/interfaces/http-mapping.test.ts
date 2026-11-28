@@ -9,6 +9,7 @@ import {
 } from '../../../src/application/errors.ts';
 import { InvalidMoneyError } from '../../../src/domain/shared/domain-error.ts';
 import type { WagerResult } from '../../../src/application/use-cases/wager-settlement.ts';
+import { logSink } from '../../../src/infrastructure/observability/logger.ts';
 
 /** Executa o filtro com uma resposta falsa e devolve o que ele escreveu. */
 function render(error: unknown) {
@@ -23,13 +24,13 @@ function render(error: unknown) {
       written.body = body;
     },
   };
-  const host = { switchToHttp: () => ({ getResponse: () => res }) };
-  const original = console.error;
-  console.error = () => {};
+  const host = { switchToHttp: () => ({ getResponse: () => res, getRequest: () => ({ correlationId: 'corr-test' }) }) };
+  const original = logSink.write;
+  logSink.write = () => {};
   try {
     new HttpErrorFilter().catch(error, host as never);
   } finally {
-    console.error = original;
+    logSink.write = original;
   }
   return written;
 }
@@ -54,8 +55,10 @@ describe('Mapeamento de erros para HTTP', () => {
     expect(out.body?.error.reason).toBe('DEADLOCK');
   });
 
-  test('erro inesperado não vaza a mensagem interna', () => {
-    expect(render(new Error('saldo 975.00 do jogador X')).body?.error.message).toBe('Unexpected error');
+  test('erro inesperado não vaza a mensagem interna e devolve o correlationId para rastrear', () => {
+    const out = render(new Error('saldo 975.00 do jogador X'));
+    expect(out.body?.error.message).toBe('Unexpected error');
+    expect(out.body?.error.correlationId).toBe('corr-test');
   });
 
   test('conflito informa a transação existente', () => {

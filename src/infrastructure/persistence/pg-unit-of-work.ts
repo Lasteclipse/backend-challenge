@@ -14,6 +14,7 @@ import {
   PgWalletRepository,
 } from './pg-repositories.ts';
 import { PgInboxRepository, PgOutboxRepository } from './pg-messaging-repositories.ts';
+import { metrics } from '../observability/metrics.ts';
 
 export interface PgUnitOfWorkOptions {
   /**
@@ -67,7 +68,11 @@ export class PgUnitOfWork implements UnitOfWork {
         });
       });
     } catch (err) {
-      throw translate(err);
+      const translated = translate(err);
+      if (translated instanceof TransientInfrastructureError && translated.reason !== 'DATABASE_UNAVAILABLE') {
+        metrics.lockConflicts.inc({ reason: translated.reason });
+      }
+      throw translated;
     }
   }
 }

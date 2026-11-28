@@ -3,6 +3,7 @@ import type { UnitOfWork } from '../../application/ports/unit-of-work.ts';
 import { systemClock, type Clock } from '../../application/ports/unit-of-work.ts';
 import { errorFields, silentLogger, type Logger } from '../observability/logger.ts';
 import { PollingLoop } from './polling-loop.ts';
+import { metrics } from '../observability/metrics.ts';
 
 export interface OutboxPublisherOptions {
   eventsQueueUrl: string;
@@ -82,8 +83,14 @@ export class OutboxPublisher {
           });
         }
       }
-      if (published) this.options.observer?.onPublished?.(published);
-      if (failed) this.options.observer?.onFailed?.(failed);
+      if (published) {
+        metrics.outboxPublished.inc({}, published);
+        this.options.observer?.onPublished?.(published);
+      }
+      if (failed) {
+        metrics.outboxFailures.inc({}, failed);
+        this.options.observer?.onFailed?.(failed);
+      }
       return due.length;
     });
   }

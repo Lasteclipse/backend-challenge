@@ -1,5 +1,7 @@
 import { Catch, HttpException, HttpStatus, type ArgumentsHost, type ExceptionFilter } from '@nestjs/common';
 import type { Response } from 'express';
+import { errorFields, jsonLogger } from '../../infrastructure/observability/logger.ts';
+import { metrics } from '../../infrastructure/observability/metrics.ts';
 import { DomainError } from '../../domain/shared/domain-error.ts';
 import {
   ApplicationError,
@@ -31,14 +33,20 @@ export interface ErrorBody {
 @Catch()
 export class HttpErrorFilter implements ExceptionFilter {
   catch(exception: unknown, host: ArgumentsHost): void {
-    const res = host.switchToHttp().getResponse<Response>();
-    const { status, body, headers } = toHttp(exception);
+    const http = host.switchToHttp();
+    const res = http.getResponse<Response>();
+    const correlationId = (http.getRequest<{ correlationId?: string } | undefined>() ?? {}).correlationId;
+    const { status, body, headers } = toHttp(exception, correlationId);
+    if (exception instanceof IdempotencyConflictError) metrics.idempotencyConflicts.inc({ channel: 'http' });
     for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
     res.status(status).json(body);
   }
 }
 
-function toHttp(exception: unknown): { status: number; body: ErrorBody; headers: Record<string, string> } {
+function toHttp(
+  exception: unknown,
+  correlationId?: string,
+): { status: number; body: ErrorBody; headers: Record<string, string> } {
   const out = (status: number, code: string, message: string, extra: Record<string, unknown> = {}, headers = {}) => ({
     status,
     body: { error: { code, message, ...extra } },
@@ -69,12 +77,6 @@ function toHttp(exception: unknown): { status: number; body: ErrorBody; headers:
   }
 
   // Inesperado: registra sem payload (pode conter dado financeiro) e devolve genérico.
-  console.error(
-    JSON.stringify({
-      level: 'error',
-      msg: 'unhandled error',
-      error: exception instanceof Error ? { name: exception.name, message: exception.message } : String(exception),
-    }),
-  );
-  return out(HttpStatus.INTERNAL_SERVER_ERROR, 'INTERNAL_ERROR', 'Unexpected error');
+  jsonLogger.error('unhandled error', { correlationId, ...errorFields(exception) });
+  return out(HttpStatus.INTERNAL_SERVER_ERROR, 'INTERNAL_ERROR', 'Unexpected error', { correlationId });
 }

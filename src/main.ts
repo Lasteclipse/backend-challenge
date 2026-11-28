@@ -2,16 +2,18 @@ import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module.ts';
 import { config } from './config.ts';
+import { jsonLogger, errorFields } from './infrastructure/observability/logger.ts';
+import { NestJsonLogger } from './infrastructure/observability/nest-json-logger.ts';
 
 async function bootstrap(): Promise<void> {
-  const app = await NestFactory.create(AppModule);
-  // SIGTERM/SIGINT disparam onModuleDestroy/onApplicationShutdown (fechamento gracioso).
+  const app = await NestFactory.create(AppModule, { logger: new NestJsonLogger() });
+  // SIGTERM/SIGINT disparam beforeApplicationShutdown (drena os workers) e onApplicationShutdown.
   app.enableShutdownHooks();
   await app.listen(config.port, '0.0.0.0');
-  console.log(JSON.stringify({ level: 'info', msg: 'application started', instance: config.instanceId, port: config.port }));
+  jsonLogger.info('application started', { port: config.port });
 }
 
 bootstrap().catch((err: unknown) => {
-  console.error(JSON.stringify({ level: 'fatal', msg: 'bootstrap failed', error: err instanceof Error ? err.message : String(err) }));
+  jsonLogger.error('bootstrap failed', errorFields(err));
   process.exit(1);
 });

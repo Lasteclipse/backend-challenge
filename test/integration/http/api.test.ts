@@ -265,6 +265,91 @@ describe('Reconciliação', () => {
   });
 });
 
+describe('Observabilidade', () => {
+  test('X-Correlation-Id: ecoa o recebido e chega aos eventos da outbox', async () => {
+    const w = await createWallet('100.00');
+    const bet = wager(w, 'BET');
+    const res = await fetch(`${base}/wagering/transactions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'Idempotency-Key': bet.key, 'X-Correlation-Id': 'trace-abc-123' },
+      body: JSON.stringify(bet.body),
+    });
+    expect(res.headers.get('x-correlation-id')).toBe('trace-abc-123');
+    const rows = await db.orm.em
+      .fork()
+      .execute<Array<{ event_type: string }>>(`select event_type from outbox_messages where payload->>'correlationId' = 'trace-abc-123'`);
+    expect(rows.map((r) => r.event_type).sort()).toEqual(['WagerTransactionProcessed', 'WalletBalanceChanged']);
+  });
+
+  test('sem header (ou com valor inseguro), gera um correlationId novo', async () => {
+    const plain = await fetch(`${base}/health/live`);
+    expect(plain.headers.get('x-correlation-id')).toMatch(/^[0-9a-f-]{36}$/);
+    const unsafe = await fetch(`${base}/health/live`, { headers: { 'X-Correlation-Id': 'x'.repeat(500) } });
+    expect(unsafe.headers.get('x-correlation-id')).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  test('log da requisição tem os ids de correlação e nenhum valor financeiro', async () => {
+    const { logSink } = await import('../../../src/infrastructure/observability/logger.ts');
+    const original = logSink.write;
+    const lines: string[] = [];
+    logSink.write = (_l, line) => lines.push(line);
+    try {
+      const w = await createWallet('100.00');
+      await submit(wager(w, 'BET', { money: { amount: '37.45', currency: 'BRL' } }));
+    } finally {
+      logSink.write = original;
+    }
+    const handled = lines.map((l) => JSON.parse(l)).find((l) => l.msg === 'wager request handled');
+    expect(handled).toMatchObject({ status: 'PROCESSED', kind: 'BET', providerId: 'provider-a' });
+    expect(handled.correlationId).toBeString();
+    expect(handled.transactionId).toBeString();
+    expect(handled.walletId).toBeString();
+    const all = lines.join('\n');
+    expect(all).not.toContain('37.45');
+    expect(all).not.toContain('62.55'); // saldo depois
+    expect(all).not.toContain('player-http');
+  });
+
+  test('/metrics reflete transações, replays, conflitos e requisições por rota', async () => {
+    const w = await createWallet('100.00');
+    const bet = wager(w, 'BET');
+    await submit(bet);
+    await submit(bet); // replay
+    await submit({ ...bet, body: { ...bet.body, money: { amount: '1.00', currency: 'BRL' } } }); // conflito
+    await submit(wager(w, 'BET', { money: { amount: '500.00', currency: 'BRL' } })); // rejeitada
+
+    const res = await fetch(`${base}/metrics`);
+    expect(res.headers.get('content-type')).toContain('text/plain');
+    const text = await res.text();
+    const value = (series: string) => {
+      const line = text.split('\n').find((l) => l.startsWith(`${series} `));
+      return line ? Number(line.split(' ').at(-1)) : 0;
+    };
+    expect(value('wager_transactions_total{channel="http",status="PROCESSED"}')).toBeGreaterThanOrEqual(1);
+    expect(value('wager_transactions_total{channel="http",status="REJECTED"}')).toBeGreaterThanOrEqual(1);
+    expect(value('wager_idempotent_replays_total{channel="http"}')).toBeGreaterThanOrEqual(1);
+    expect(value('wager_idempotency_conflicts_total{channel="http"}')).toBeGreaterThanOrEqual(1);
+    expect(value('http_requests_total{method="POST",route="/wagering/transactions",status="409"}')).toBeGreaterThanOrEqual(1);
+    expect(text).toContain('wallet_lock_wait_seconds_bucket');
+    expect(text).toContain('wager_processing_duration_seconds_count{channel="http"}');
+    expect(text).toMatch(/outbox_pending_messages \d+/);
+    expect(text).toMatch(/outbox_lag_seconds [\d.]+/);
+  });
+
+  test('reconciliação divergente incrementa a métrica', async () => {
+    const before = await (await fetch(`${base}/metrics`)).text();
+    const count = (t: string) => Number(/reconciliation_divergences_total (\d+)/.exec(t)?.[1] ?? 0);
+    const w = await createWallet('100.00');
+    await db.orm.em.fork().transactional(async (em) => {
+      await em.execute(`set local session_replication_role = replica`);
+      await em.execute(`update wallets set balance = 99 where id = ?`, [w.id]);
+    });
+    await call('POST', `/wallets/${w.id}/reconciliation`);
+    const after = await (await fetch(`${base}/metrics`)).text();
+    expect(count(after)).toBe(count(before) + 1);
+  });
+});
+
 describe('Health', () => {
   test('/health/live responde sem autenticação', async () => {
     const res = await call('GET', '/health/live');

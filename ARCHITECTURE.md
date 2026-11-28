@@ -20,12 +20,13 @@ Cada seção indica o status:
 8. [Mensageria: inbox, ack e DLQ](#8-mensageria-inbox-ack-e-dlq)
 9. [Transactional outbox](#9-transactional-outbox)
 10. [Status da transação e referências fora de ordem](#10-status-da-transação-e-referências-fora-de-ordem)
-11. [Tipos de erro e códigos HTTP](#11-tipos-de-erro-e-códigos-http)
+11. [API HTTP, erros e códigos](#11-api-http-erros-e-códigos)
 12. [Garantias no schema](#12-garantias-no-schema)
 13. [Execução local (Docker)](#13-execução-local-docker)
-14. [Autenticação](#14-autenticação)
-15. [Revisão de brechas](#15-revisão-de-brechas)
-16. [Limitações conhecidas](#16-limitações-conhecidas)
+14. [Observabilidade](#14-observabilidade)
+15. [Autenticação](#15-autenticação)
+16. [Revisão de brechas](#16-revisão-de-brechas)
+17. [Limitações conhecidas](#17-limitações-conhecidas)
 
 ---
 
@@ -500,7 +501,7 @@ Migrations versionadas e reversíveis (`up` e `down`) pelo MikroORM, aplicadas p
 | `test/integration/persistence/repositories.test.ts` | ida e volta registro ⇄ domínio, escrita condicionada, paginação, saldo reconstruído e o lock: a segunda transação espera a primeira e lê o saldo já atualizado; wallets diferentes não se bloqueiam |
 | `test/integration/application/use-cases.test.ts` | criação de wallet (inclusive 10 simultâneas para o mesmo jogador), replay, conflito, validação, timeout de lock, referências fora de ordem, reversões |
 | `test/integration/application/concurrency.test.ts` e `multi-process.test.ts` | cenários da seção 6.1 |
-| `test/integration/application/failures.test.ts` | processo morto, reinício, brechas da seção 15, casos de borda de referência, corrida de key entre wallets |
+| `test/integration/application/failures.test.ts` | processo morto, reinício, brechas da seção 16, casos de borda de referência, corrida de key entre wallets |
 
 ## 13. Execução local (Docker)
 
@@ -541,7 +542,49 @@ Verificado até aqui:
 | `SIGTERM` | `exit=0`, hooks de shutdown executados |
 | `--scale app=5` | 5 réplicas saudáveis, tráfego dividido igualmente |
 
-## 14. Autenticação
+## 14. Observabilidade
+
+**Status:** implementado e testado (`test/unit/infrastructure/observability.test.ts` e a seção "Observabilidade" de `test/integration/http/api.test.ts`).
+
+### Logs
+
+Uma linha JSON por evento (`src/infrastructure/observability/logger.ts`), com `level`, `time`, `instance` e `msg`. Os logs internos do Nest também saem nesse formato (`NestJsonLogger`).
+
+| Evento | Campos de correlação |
+|---|---|
+| `wager request handled` (HTTP) | `correlationId`, `transactionId`, `walletId`, `providerId`, `kind`, `status`, `failureCode`, `idempotentReplay`, `durationMs` |
+| `message processed` / `acknowledged` / `sent to dead-letter queue` (fila) | `messageId`, `correlationId`, `sqsMessageId`, `receiveCount`, `walletId`, `providerId`, `transactionId`, `status` |
+| `pending reference retried` (worker) | `transactionId`, `attempt`, `status`, `failureCode` |
+| `outbox publish failed` | `eventId`, `eventType`, `attempts` |
+
+**Dados sensíveis:** valores, saldos, `playerId` e payloads nunca são logados. Os ids bastam para chegar a tudo pelo banco, com controle de acesso. Além da disciplina nos pontos de log, o logger **redige** os campos `amount`, `money`, `balance`, `playerId`, `payload` e `body` caso sejam passados por engano. O teste HTTP faz uma aposta de 37.45 e confere que nem o valor, nem o saldo resultante, nem o jogador aparecem em nenhuma linha. Erro inesperado devolve `INTERNAL_ERROR` genérico com o `correlationId`, para rastrear sem vazar detalhes.
+
+**Correlação:** o `correlationId` vem do header `X-Correlation-Id` ou `X-Request-Id` (gerado pelo nginx), se tiver um formato seguro; senão é gerado. Ele volta no header de resposta e é gravado em todos os eventos da outbox daquela operação. Na fila, o `messageId` da mensagem faz esse papel.
+
+### Métricas
+
+`GET /metrics`, formato texto do Prometheus, num registro próprio e pequeno (`metrics-registry.ts`: contador, gauge e histograma), sem dependência externa.
+
+| Pedido pelo desafio | Métrica |
+|---|---|
+| Transações por status | `wager_transactions_total{status, channel}` (channel = http, sqs, worker; replays não contam) |
+| Duplicatas detectadas | `wager_idempotent_replays_total{channel}`, `sqs_inbox_duplicates_total`, `wager_idempotency_conflicts_total{channel}` |
+| Retries | `sqs_transient_retries_total`, `outbox_publish_failures_total`, `reference_retries_total{result}` |
+| Mensagens em DLQ | `sqs_dead_lettered_total{code}` (enviadas por esta instância) e `sqs_dead_letter_queue_messages` (profundidade atual da DLQ, lida do SQS na coleta) |
+| Conflitos de lock | `wallet_lock_conflicts_total{reason}` (lock timeout, deadlock, version) e `wallet_lock_wait_seconds` (histograma da espera pelo `FOR UPDATE`) |
+| Outbox lag | `outbox_lag_seconds` (idade do evento pendente mais antigo) e `outbox_pending_messages`, lidos do banco na coleta; `outbox_published_total` |
+| Latência de processamento | `wager_processing_duration_seconds{channel}` |
+| Extras | `reconciliation_divergences_total`, `http_requests_total{method, route, status}`, `http_request_duration_seconds` |
+
+As rotas entram nas métricas pelo **padrão** (`/wallets/:walletId`), não pela URL, para ids não multiplicarem as séries. O status vem do evento `finish` da resposta, que já tem o status final mesmo quando o filtro de erro responde.
+
+**Por instância:** contadores e histogramas ficam na memória de cada réplica. O Prometheus faz o scrape de cada instância e agrega com `sum()`. Gauges de fonte compartilhada (outbox, DLQ) mostram o mesmo valor em todas. O `/metrics` fica aberto como os health checks; em produção, restrito à rede interna.
+
+### Health checks
+
+`/health/live` só confirma que o processo responde; `/health/ready` confere PostgreSQL e SQS (503 quando um deles cai). Ver seção 13.
+
+## 15. Autenticação
 
 **Status:** em aberto. Proposta: não implementar e deixar o ponto de extensão.
 
@@ -552,7 +595,7 @@ Autenticação não pontua no desafio. O ponto de extensão já existe no códig
 - o guard valida o token e confere que o `providerId` do corpo é o mesmo do token, para um provedor não enviar operações em nome de outro;
 - health checks ficam abertos; mensagens da fila são canal interno confiável, mas o `providerId` delas passa pelas mesmas validações de domínio.
 
-## 15. Revisão de brechas
+## 16. Revisão de brechas
 
 Depois dos casos de uso, o código foi revisado procurando falhas. Cada brecha encontrada ganhou correção e teste, e a correção principal foi conferida com contraprova (bug reintroduzido → teste falha):
 
@@ -567,7 +610,7 @@ Depois dos casos de uso, o código foi revisado procurando falhas. Cada brecha e
 
 **Comportamento conhecido, não tratado como brecha:** um provedor pode enviar vários `WIN` para a mesma `BET` com ids externos diferentes (rodadas com prêmios múltiplos, como free spins). Cada um credita. A idempotência protege contra a **mesma** operação repetida, não contra operações distintas legítimas.
 
-## 16. Limitações conhecidas
+## 17. Limitações conhecidas
 
 - O nginx resolve as réplicas pelo DNS do Docker; é um balanceador para ambiente local, não para produção.
 - A imagem do LocalStack está fixada em 4.0 (ver seção 3).

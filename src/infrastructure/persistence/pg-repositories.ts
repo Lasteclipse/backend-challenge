@@ -20,6 +20,7 @@ import {
   toWallet,
 } from './mappers.ts';
 import { LedgerEntrySchema, WagerTransactionSchema, WalletSchema } from './schemas.ts';
+import { metrics } from '../observability/metrics.ts';
 
 /**
  * Estratégia de escrita: comandos explícitos (`insert`, `nativeUpdate`) em vez
@@ -49,11 +50,14 @@ export class PgWalletRepository implements WalletRepository {
   constructor(private readonly em: EntityManager) {}
 
   async findById(id: string, options: { forUpdate?: boolean } = {}): Promise<Wallet | undefined> {
+    const started = performance.now();
     const record = await this.em.findOne(
       WalletSchema,
       { id },
       options.forUpdate ? { lockMode: LockMode.PESSIMISTIC_WRITE, refresh: true } : {},
     );
+    // Tempo esperando o lock: uma wallet "quente" aparece aqui antes de virar timeout.
+    if (options.forUpdate) metrics.lockWait.observe((performance.now() - started) / 1000);
     return record ? toWallet(record) : undefined;
   }
 

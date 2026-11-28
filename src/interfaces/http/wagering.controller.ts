@@ -3,8 +3,11 @@ import type { Response } from 'express';
 import { ProcessWagerTransactionUseCase } from '../../application/use-cases/process-wager-transaction.ts';
 import type { WagerResult } from '../../application/use-cases/wager-settlement.ts';
 import { WalletQueries, type WagerTransactionView } from '../../application/use-cases/queries.ts';
+import { jsonLogger } from '../../infrastructure/observability/logger.ts';
+import { metrics } from '../../infrastructure/observability/metrics.ts';
 import { parseWagerRequest } from './request-parsing.ts';
 import { ProviderAuthGuard } from './provider-auth.guard.ts';
+import { CorrelationId } from './observability.interceptor.ts';
 
 /**
  * Status HTTP do resultado de uma transação. O mesmo status é devolvido no
@@ -39,10 +42,30 @@ export class WageringController {
   async submit(
     @Body() body: unknown,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @CorrelationId() correlationId: string | undefined,
     @Res({ passthrough: true }) res: Response,
   ): Promise<WagerResult> {
-    const result = await this.processWager.execute(parseWagerRequest(body, idempotencyKey));
+    const started = performance.now();
+    const command = parseWagerRequest(body, idempotencyKey);
+    const result = await this.processWager.execute(command, { correlationId, causationId: correlationId });
     res.status(statusForResult(result));
+
+    const durationMs = performance.now() - started;
+    if (result.idempotentReplay) metrics.idempotentReplays.inc({ channel: 'http' });
+    else metrics.transactions.inc({ status: result.status, channel: 'http' });
+    metrics.processing.observe(durationMs / 1000, { channel: 'http' });
+    // Sem valores nem playerId: só identificadores e o resultado.
+    jsonLogger.info('wager request handled', {
+      correlationId,
+      transactionId: result.transactionId,
+      walletId: command.walletId,
+      providerId: command.providerId,
+      kind: command.kind,
+      status: result.status,
+      failureCode: result.failureCode,
+      idempotentReplay: result.idempotentReplay,
+      durationMs: Math.round(durationMs),
+    });
     return result;
   }
 

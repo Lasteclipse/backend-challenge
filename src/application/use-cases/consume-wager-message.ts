@@ -22,11 +22,19 @@ export const WAGER_MESSAGE_TYPE = 'WagerTransactionRequested';
  * Erro transitório não vira resultado: é lançado (TransientInfrastructureError)
  * e a mensagem volta para a fila com backoff.
  */
-export type ConsumeOutcome =
+export type ConsumeOutcome = (
   | { action: 'ack'; reason: 'processed'; result: WagerResult }
   | { action: 'ack'; reason: 'duplicate' }
   | { action: 'ack'; reason: 'conflict'; existingTransactionId: string }
-  | { action: 'dead-letter'; reason: string; code: string };
+  | { action: 'dead-letter'; reason: string; code: string }
+) & { meta: MessageMeta };
+
+/** Identificadores para log e métricas (nunca valores financeiros). */
+export interface MessageMeta {
+  messageId?: string;
+  walletId?: string;
+  providerId?: string;
+}
 
 interface ParsedMessage {
   messageId: string;
@@ -53,26 +61,33 @@ export class ConsumeWagerMessageUseCase {
     try {
       message = this.parseMessage(rawBody);
     } catch (err) {
-      if (err instanceof DomainError) return { action: 'dead-letter', reason: err.message, code: err.code };
+      if (err instanceof DomainError) {
+        return { action: 'dead-letter', reason: err.message, code: err.code, meta: bestEffortMeta(rawBody) };
+      }
       throw err;
     }
+    const meta: MessageMeta = {
+      messageId: message.messageId,
+      walletId: message.parsed.command.walletId,
+      providerId: message.parsed.command.providerId,
+    };
 
     const payloadHash = sha256Hex(rawBody);
     const attempt = () => this.uow.run((repos) => this.consumeWithin(repos, message, payloadHash));
     try {
       try {
-        return await attempt();
+        return { ...(await attempt()), meta } as ConsumeOutcome;
       } catch (err) {
         // Mesma key de outra mensagem confirmada no meio: na segunda volta ela é visível (replay/conflito).
-        if (isIdempotencyRace(err)) return await attempt();
+        if (isIdempotencyRace(err)) return { ...(await attempt()), meta } as ConsumeOutcome;
         throw err;
       }
     } catch (err) {
       if (err instanceof IdempotencyConflictError) {
-        return { action: 'ack', reason: 'conflict', existingTransactionId: err.existingTransactionId };
+        return { action: 'ack', reason: 'conflict', existingTransactionId: err.existingTransactionId, meta };
       }
-      if (err instanceof WalletNotFoundError) return { action: 'dead-letter', reason: err.message, code: err.code };
-      if (err instanceof DomainError) return { action: 'dead-letter', reason: err.message, code: err.code };
+      if (err instanceof WalletNotFoundError) return { action: 'dead-letter', reason: err.message, code: err.code, meta };
+      if (err instanceof DomainError) return { action: 'dead-letter', reason: err.message, code: err.code, meta };
       if (err instanceof TransientInfrastructureError) throw err;
       // Desconhecido: tratado como transitório. Depois do limite de entregas, o SQS manda para a DLQ.
       throw new TransientInfrastructureError('DATABASE_UNAVAILABLE', err);
@@ -83,7 +98,7 @@ export class ConsumeWagerMessageUseCase {
     repos: TransactionalRepositories,
     message: ParsedMessage,
     payloadHash: string,
-  ): Promise<ConsumeOutcome> {
+  ): Promise<{ action: 'ack'; reason: 'processed'; result: WagerResult } | { action: 'ack'; reason: 'duplicate' }> {
     const now = this.clock();
     const inbox = InboxMessage.receive({
       messageId: message.messageId,
@@ -144,6 +159,17 @@ export class ConsumeWagerMessageUseCase {
     };
     // Mesma validação da API: identidade do provedor e regras de valor iguais nos dois canais.
     return { messageId, parsed: this.processWager.parse(command) };
+  }
+}
+
+/** Melhor esforço para identificar uma mensagem inválida no log (sem confiar no formato). */
+function bestEffortMeta(rawBody: string): MessageMeta {
+  try {
+    const json = JSON.parse(rawBody) as { messageId?: unknown; data?: { walletId?: unknown; providerId?: unknown } };
+    const pick = (v: unknown) => (typeof v === 'string' && v.length <= 255 ? v : undefined);
+    return { messageId: pick(json.messageId), walletId: pick(json.data?.walletId), providerId: pick(json.data?.providerId) };
+  } catch {
+    return {};
   }
 }
 

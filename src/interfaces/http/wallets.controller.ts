@@ -4,6 +4,7 @@ import { WalletQueries, type LedgerPageView, type WalletDetailsView } from '../.
 import { ReconcileWalletUseCase, type ReconciliationReport } from '../../application/use-cases/reconcile-wallet.ts';
 import { parseCreateWalletBody, parseLimit } from './request-parsing.ts';
 import { ProviderAuthGuard } from './provider-auth.guard.ts';
+import { CorrelationId } from './observability.interceptor.ts';
 
 @Controller('wallets')
 @UseGuards(ProviderAuthGuard)
@@ -16,8 +17,8 @@ export class WalletsController {
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
-  create(@Body() body: unknown): Promise<WalletView> {
-    return this.createWallet.execute(parseCreateWalletBody(body));
+  create(@Body() body: unknown, @CorrelationId() correlationId: string | undefined): Promise<WalletView> {
+    return this.createWallet.execute(parseCreateWalletBody(body), { correlationId, causationId: correlationId });
   }
 
   @Get(':walletId')

@@ -2,7 +2,7 @@ import { Injectable, type CanActivate, type ExecutionContext } from '@nestjs/com
 
 /**
  * Identidade do provedor que fez a chamada. Ponto de extensão da autenticação
- * (ARCHITECTURE.md, seção 14): numa implementação real, vem do token OIDC
+ * (ARCHITECTURE.md, seção 15): numa implementação real, vem do token OIDC
  * (Keycloak, fluxo client credentials) validado pelo guard.
  */
 export interface ProviderIdentity {

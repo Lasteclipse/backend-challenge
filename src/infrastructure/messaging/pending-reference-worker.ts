@@ -3,6 +3,7 @@ import { systemClock, type Clock } from '../../application/ports/unit-of-work.ts
 import type { ResolvePendingTransactionUseCase } from '../../application/use-cases/resolve-pending-transaction.ts';
 import { errorFields, silentLogger, type Logger } from '../observability/logger.ts';
 import { PollingLoop } from './polling-loop.ts';
+import { metrics } from '../observability/metrics.ts';
 
 export interface PendingReferenceWorkerOptions {
   batchSize?: number;
@@ -51,7 +52,16 @@ export class PendingReferenceWorker {
     for (const { id, attempts } of claimed) {
       try {
         const result = await this.resolvePending.execute(id, { attemptsSoFar: attempts });
-        this.log.info('pending reference retried', { transactionId: id, attempt: attempts + 1, status: result.status });
+        metrics.referenceRetries.inc({ result: result.status });
+        if (!result.idempotentReplay && result.status !== 'PENDING_REFERENCE') {
+          metrics.transactions.inc({ status: result.status, channel: 'worker' });
+        }
+        this.log.info('pending reference retried', {
+          transactionId: id,
+          attempt: attempts + 1,
+          status: result.status,
+          failureCode: result.failureCode,
+        });
       } catch (err) {
         // A reserva vence sozinha: outra rodada (desta ou de outra instância) tenta de novo.
         this.log.warn('pending reference retry failed', { transactionId: id, ...errorFields(err) });
