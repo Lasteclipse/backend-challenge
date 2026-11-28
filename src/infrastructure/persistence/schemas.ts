@@ -118,4 +118,32 @@ export const LedgerEntrySchema = new EntitySchema<LedgerEntryRecord>({
   },
 });
 
-export const PERSISTENCE_SCHEMAS = [WalletSchema, WagerTransactionSchema, LedgerEntrySchema];
+export interface OutboxRecord {
+  id: string;
+  aggregateId: string;
+  eventType: string;
+  payload: Record<string, unknown>;
+  occurredAt: Date;
+  attempts: number;
+  nextAttemptAt: Date | null;
+  publishedAt: Date | null;
+  lastError: string | null;
+}
+
+export const OutboxSchema = new EntitySchema<OutboxRecord>({
+  name: 'OutboxRecord',
+  tableName: 'outbox_messages',
+  properties: {
+    id: { type: 'uuid', primary: true },
+    aggregateId: { type: 'text' },
+    eventType: { type: 'text' },
+    payload: { type: 'json', columnType: 'jsonb' },
+    occurredAt: timestamptz,
+    attempts: { type: 'integer' },
+    nextAttemptAt: { ...timestamptz, nullable: true },
+    publishedAt: { ...timestamptz, nullable: true },
+    lastError: { type: 'text', nullable: true },
+  },
+});
+
+export const PERSISTENCE_SCHEMAS = [WalletSchema, WagerTransactionSchema, LedgerEntrySchema, OutboxSchema];

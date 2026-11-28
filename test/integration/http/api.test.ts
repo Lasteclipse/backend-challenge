@@ -15,6 +15,7 @@ beforeAll(async () => {
   db = await createTestDatabase('http');
   // A configuração do ORM lê DATABASE_URL ao carregar o módulo: define antes do import.
   process.env.DATABASE_URL = db.url;
+  process.env.WORKERS_ENABLED = 'false'; // a fila tem testes próprios; aqui só a API
   const { NestFactory } = await import('@nestjs/core');
   const { AppModule } = await import('../../../src/app.module.ts');
   app = await NestFactory.create(AppModule, { logger: false });

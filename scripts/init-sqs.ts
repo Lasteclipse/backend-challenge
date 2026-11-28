@@ -51,4 +51,22 @@ const main = await sqs.send(
   }),
 );
 
-console.log(JSON.stringify({ level: 'info', msg: 'sqs queues ready', queue: main.QueueUrl, dlq: dlq.QueueUrl, maxReceiveCount: MAX_RECEIVE_COUNT }));
+// Destino dos eventos de integração (outbox). FIFO por aggregateId; o
+// MessageDeduplicationId é o eventId, e o consumidor final deduplica por ele.
+const events = await sqs.send(
+  new CreateQueueCommand({
+    QueueName: config.queues.wagerEvents,
+    Attributes: { FifoQueue: 'true', ContentBasedDeduplication: 'false' },
+  }),
+);
+
+console.log(
+  JSON.stringify({
+    level: 'info',
+    msg: 'sqs queues ready',
+    queue: main.QueueUrl,
+    dlq: dlq.QueueUrl,
+    events: events.QueueUrl,
+    maxReceiveCount: MAX_RECEIVE_COUNT,
+  }),
+);

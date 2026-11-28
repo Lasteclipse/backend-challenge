@@ -298,7 +298,9 @@ A garantia é a constraint `UNIQUE (idempotency_key)` no banco, não cache em me
 
 ## 8. Mensageria: inbox, ack e DLQ
 
-**Status:** filas implementadas; consumer planejado.
+**Status:** implementado e testado contra LocalStack real (`test/integration/messaging/consumer.test.ts`).
+
+Peças: `ConsumeWagerMessageUseCase` (aplicação: decide ack, DLQ ou retry) e `SqsWagerConsumer` (infraestrutura: long polling, ack, visibilidade, DLQ). O consumer reusa **o mesmo** `ProcessWagerTransactionUseCase` da API, com o método `executeWithin`, que roda dentro da transação aberta pelo consumer para a inbox entrar nela.
 
 O SQS entrega **pelo menos uma vez**. O consumer:
 
@@ -318,11 +320,40 @@ Se o processo morrer entre o commit e o ack, a mensagem reaparece depois do visi
 
 A fila `wager-transactions.fifo` usa `MessageGroupId = walletId` para ordenar por wallet. Isso é otimização: a correção não depende da ordem do broker.
 
-**Shutdown:** no `SIGTERM`, o consumer para de pedir mensagens, termina as que estão em andamento e encerra. O Compose dá 30 s (`stop_grace_period`). O desligamento gracioso da aplicação já foi verificado (`exit=0` com log `application shutdown complete`).
+Detalhes da classificação:
+
+- **Permanente** (JSON inválido, tipo desconhecido, `OPENING` vindo de fora, payload inválido, wallet inexistente): a mensagem é copiada para a DLQ **na hora**, com os atributos `failureCode` e `failureReason`, e apagada da fila principal. Esperar 5 entregas para algo que nunca vai dar certo só atrasaria a investigação.
+- **Transitório:** sem ack. A visibilidade é estendida com backoff (`2 s × 2^(entregas−1)`, teto de 5 min). Depois de `maxReceiveCount` (5) entregas, a **redrive policy** da própria fila move para a DLQ.
+- **Erro desconhecido:** tratado como transitório; o limite de entregas garante que não fica em loop.
+- **Conflito de idempotência:** ack. O resultado é final, e reenviar daria o mesmo conflito.
+
+Inbox: `INSERT … ON CONFLICT DO NOTHING` em `(consumer_name, message_id)`, como **primeiro** passo da transação. Se duas réplicas recebem a mesma mensagem ao mesmo tempo, o INSERT da segunda espera o COMMIT da primeira e então não insere nada: a segunda dá ack como duplicata.
+
+**Shutdown:** no `SIGTERM`, `MessagingRuntime.beforeApplicationShutdown` roda antes de fechar o banco. O consumer interrompe o long polling, devolve imediatamente (visibilidade 0) as mensagens recebidas e ainda não iniciadas, termina a que está em andamento (até 25 s) e só então a aplicação fecha. O Compose dá 30 s (`stop_grace_period`).
+
+Provas (LocalStack + PostgreSQL reais):
+
+| Cenário | Resultado |
+|---|---|
+| Mensagem processada | transação, inbox e 2 eventos na outbox gravados juntos; ack depois |
+| Mesma mensagem entregue 3 vezes | 1 processada, 2 duplicatas, 1 débito |
+| Worker morto depois do commit e antes do ack | reentrega detectada pela inbox; 1 débito |
+| Falha transitória 2 vezes | processada na 3ª entrega, sem DLQ |
+| Falha transitória que nunca passa (`maxReceiveCount` 2) | o SQS move para a DLQ; nada gravado |
+| JSON inválido, `OPENING`, wallet inexistente | DLQ direto, com `failureCode`; nada gravado |
+| Aposta sem saldo | `REJECTED` e ack; DLQ vazia |
+| Falha no último passo (gravação da outbox) | transação, saldo, ledger e inbox desfeitos juntos; a reentrega grava tudo |
+| `stop()` com mensagem em andamento e outras no lote | a em andamento termina; as outras voltam e outra instância processa |
+
+Na stack real (3 réplicas): a mesma mensagem enviada 4 vezes → 1 `processed` + 3 `duplicate`, saldo correto, eventos publicados. Um `docker stop` numa réplica registra `draining background workers` → `sqs consumer stopped (drained: true)` → `application shutdown complete`.
 
 ## 9. Transactional outbox
 
-**Status:** planejado.
+**Status:** implementado e testado contra LocalStack real (`test/integration/messaging/outbox.test.ts`).
+
+Os eventos são classes (`src/domain/messaging/wagering-events.ts`) que estendem o envelope abstrato `IntegrationEvent`, com `eventType` e `version` declarados no tipo. `data` carrega só JSON estável (`MoneyProps`, ids). Os eventos são gravados em `recordStatusEvents`, chamado na mesma transação que muda status, saldo e ledger. A abertura de wallet também gera eventos, porque é uma mudança de saldo.
+
+Destino: fila `wager-events.fifo`, criada pelo `sqs-init`, com `MessageGroupId = aggregateId` e `MessageDeduplicationId = eventId`.
 
 Eventos de integração são gravados na tabela `outbox_messages` na **mesma transação** da mudança financeira. Um worker publica depois do commit:
 
@@ -339,13 +370,28 @@ Se o processo publicar e morrer antes de marcar `published_at`, o evento sai de 
 | `WalletBalanceChanged` | somente quando o saldo muda |
 | `WagerTransactionPendingReference` | referência ausente |
 
+Provas:
+
+| Cenário | Resultado |
+|---|---|
+| BET | `WagerTransactionProcessed` + `WalletBalanceChanged` (com saldo antes/depois e `walletVersion`); publicados e marcados |
+| LOSS / rejeição | só `Processed` / só `Rejected`: sem `WalletBalanceChanged`, porque o saldo não mudou |
+| Dois publishers ao mesmo tempo sobre 60 eventos | cada evento enviado exatamente uma vez (contado por `SendMessage`, já que o FIFO esconderia duplicatas); os dois trabalharam |
+| Commit confirmado, publisher "morre" depois do envio e antes de marcar | a linha continua pendente; outra instância republica com os **mesmos** eventIds |
+| Falha no SQS | `attempts` = 1, `last_error` gravado, próxima tentativa agendada; antes do backoff vencer ninguém pega; depois publica |
+| Outbox lag | `pendingStats`: pendentes e idade da mais antiga (base da métrica) |
+
 ## 10. Status da transação e referências fora de ordem
 
 **Status:** transições e resolução implementadas e testadas; o agendamento do worker (backoff, limite) vem com a mensageria.
 
 **Resolução imediata.** Quando uma transação é decidida, o caso de uso procura, na mesma transação SQL, as operações da mesma wallet em `PENDING_REFERENCE` que esperavam por ela e as resolve na hora. Na prática, um ROLLBACK que chegou antes da BET é aplicado assim que a BET chega, sem esperar o worker.
 
-**Worker** (`ResolvePendingTransactionUseCase`): trava a wallet, relê a transação depois do lock (outra instância pode ter resolvido) e tenta de novo; com `giveUp`, rejeita com `REFERENCE_NOT_FOUND`.
+**Worker** (`PendingReferenceWorker` + `ResolvePendingTransactionUseCase`): a cada rodada, reserva as pendências vencidas com `FOR UPDATE SKIP LOCKED`, empurrando o próximo horário para um *lease* de 30 s. Assim, duas réplicas não pegam a mesma pendência, e se o worker morrer, ela volta a vencer e outra assume. Para cada uma: trava a wallet, relê a transação depois do lock e tenta de novo.
+
+**Limite (decisão):** backoff exponencial de 2 s, 4 s, 8 s ... (teto de 5 min) e **8 tentativas, cerca de 8,5 minutos** (`src/application/reference-retry-policy.ts`). Provedores mandam REFUND/ROLLBACK fora de ordem por segundos ou poucos minutos; passado disso, a referência provavelmente não existe, e o provedor precisa saber. Esgotado o limite: `REJECTED` com `REFERENCE_NOT_FOUND` (ou `REFERENCE_NOT_PROCESSED`, se a referência existe mas também ficou presa) e o evento `WagerTransactionRejected` publicado. Colunas `reference_attempts` e `next_reference_attempt_at` (terceira migration), com índice parcial nas pendentes.
+
+Provas (`test/integration/messaging/pending-reference-worker.test.ts`): referência que nunca chega é rejeitada no limite com o evento correspondente; referência que chega antes é aplicada; dois workers concorrentes reservam conjuntos disjuntos.
 
 ![Status da transação](docs/diagrams/05-status-transacao.svg)
 
@@ -465,8 +511,8 @@ Migrations versionadas e reversíveis (`up` e `down`) pelo MikroORM, aplicadas p
 | 1 | `postgres` | banco; espera ficar saudável |
 | 1 | `localstack` | simula o SQS |
 | 2 | `migrate` | aplica migrations e termina; evita réplicas migrando juntas |
-| 2 | `sqs-init` | cria a fila FIFO e a DLQ (redrive após 5 entregas) e termina |
-| 3 | `app` ×3 | réplicas com API, consumer e workers |
+| 2 | `sqs-init` | cria a fila FIFO, a DLQ (redrive após 5 entregas) e a fila de eventos `wager-events.fifo`, e termina |
+| 3 | `app` ×3 | réplicas com API, consumer, publisher da outbox e worker de pendências (`WORKERS_ENABLED=true`) |
 | 4 | `nginx` | porta 3000; distribui o HTTP entre as réplicas |
 
 **Por que 3 réplicas:** o desafio exige correção com três ou mais instâncias. Com uma só, locks e caches em memória parecem funcionar; com três, quebram, o que força as garantias para o banco. Com três também dá para derrubar uma e ainda ter duas disputando. O número muda com `docker compose up -d --scale app=N`.
@@ -475,7 +521,7 @@ Migrations versionadas e reversíveis (`up` e `down`) pelo MikroORM, aplicadas p
 
 ```powershell
 docker compose run --rm tools bun run test:unit
-docker compose up -d postgres
+docker compose up -d postgres localstack
 docker compose run --rm tools bun run test:integration
 docker compose run --rm tools bun run typecheck
 ```

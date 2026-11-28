@@ -34,6 +34,7 @@ describe('Migrations', () => {
     expect(applied.map((m) => m.name)).toEqual([
       'Migration20261128000000_InitialSchema',
       'Migration20261128120000_ObservedBalance',
+      'Migration20261129000000_ReferenceRetry',
     ]);
     expect(await existingTables()).toEqual(TABLES);
     expect(await existingFunctions()).toEqual(['ledger_reject_mutation', 'wallets_require_matching_ledger']);
@@ -47,9 +48,12 @@ describe('Migrations', () => {
     await db.orm.migrator.down();
     const cols = await db.orm.em.fork().execute<Array<{ column_name: string }>>(
       `select column_name from information_schema.columns
-        where table_name = 'wager_transactions' and column_name = 'observed_balance'`,
+        where table_name = 'wager_transactions'
+          and column_name in ('observed_balance', 'reference_attempts', 'next_reference_attempt_at')
+        order by column_name`,
     );
-    expect(cols).toHaveLength(0);
+    // Só a última (ReferenceRetry) foi desfeita: observed_balance continua.
+    expect(cols.map((c) => c.column_name)).toEqual(['observed_balance']);
     expect(await existingTables()).toEqual(TABLES);
   });
 

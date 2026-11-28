@@ -2,6 +2,8 @@ import type { Money } from '../../domain/shared/money.ts';
 import type { Wallet } from '../../domain/wallet/wallet.ts';
 import type { WalletLedgerEntry } from '../../domain/wallet/wallet-ledger-entry.ts';
 import type { WagerTransaction } from '../../domain/wagering/wager-transaction.ts';
+import type { OutboxMessage } from '../../domain/messaging/outbox-message.ts';
+import type { InboxMessage } from '../../domain/messaging/inbox-message.ts';
 
 /**
  * Portas de persistência usadas pelos casos de uso. A aplicação depende só
@@ -35,6 +37,31 @@ export interface WagerTransactionRepository {
   observedBalance(transactionId: string): Promise<Money | undefined>;
   /** Transações em PENDING_REFERENCE que esperam por (providerId, externalTransactionId). */
   findPendingReferencing(providerId: string, externalTransactionId: string): Promise<WagerTransaction[]>;
+  /** Agenda a próxima tentativa de uma pendência de referência. */
+  scheduleReferenceRetry(transactionId: string, attempts: number, nextAttemptAt: Date): Promise<void>;
+  /**
+   * Reserva pendências vencidas para ESTE worker: lê com SKIP LOCKED e empurra
+   * o próximo horário para `leaseUntil`, então outra instância não pega as mesmas.
+   */
+  claimDueReferenceRetries(now: Date, leaseUntil: Date, limit: number): Promise<Array<{ id: string; attempts: number }>>;
+}
+
+export interface OutboxRepository {
+  add(message: OutboxMessage): Promise<void>;
+  /** Mensagens pendentes e vencidas, travadas com FOR UPDATE SKIP LOCKED: cada publisher pega linhas diferentes. */
+  claimDue(now: Date, limit: number): Promise<OutboxMessage[]>;
+  markPublished(message: OutboxMessage): Promise<void>;
+  saveRetry(message: OutboxMessage, error: string): Promise<void>;
+  /** Pendentes e idade da mais antiga (outbox lag). */
+  pendingStats(now: Date): Promise<{ pending: number; oldestAgeMs: number }>;
+}
+
+export interface InboxRepository {
+  /**
+   * Registra a mensagem como recebida e processada. Devolve `false` se ela já
+   * estava registrada (reentrega): quem chama não deve processar de novo.
+   */
+  register(message: InboxMessage): Promise<boolean>;
 }
 
 export interface LedgerPage {

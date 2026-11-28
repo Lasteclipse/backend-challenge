@@ -1,0 +1,293 @@
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import type { UnitOfWork, TransactionalRepositories } from '../../../src/application/ports/unit-of-work.ts';
+import { TransientInfrastructureError } from '../../../src/application/errors.ts';
+import { ConsumeWagerMessageUseCase } from '../../../src/application/use-cases/consume-wager-message.ts';
+import { ProcessWagerTransactionUseCase } from '../../../src/application/use-cases/process-wager-transaction.ts';
+import { SqsWagerConsumer, type SqsConsumerOptions } from '../../../src/infrastructure/messaging/sqs-wager-consumer.ts';
+import { PgUnitOfWork } from '../../../src/infrastructure/persistence/pg-unit-of-work.ts';
+import { createTestDatabase, type TestDatabase } from '../support/database.ts';
+import { buildApp, command, expectConsistent, newWallet, statusCounts } from '../support/app.ts';
+import { approximateCount, createTestQueues, eventually, receiveAll, send, wagerEnvelope, type TestQueues } from '../support/sqs.ts';
+
+/**
+ * Consumer contra PostgreSQL e LocalStack reais: inbox, ack após o commit,
+ * redelivery, erros transitórios e permanentes, DLQ e shutdown.
+ */
+
+let db: TestDatabase;
+let app: ReturnType<typeof buildApp>;
+beforeAll(async () => {
+  db = await createTestDatabase('consumer');
+  app = buildApp(db.orm);
+});
+afterAll(async () => {
+  await db.destroy();
+});
+
+type Outcomes = Record<string, number>;
+
+function consumerFor(q: TestQueues, uow: UnitOfWork, extra: Partial<SqsConsumerOptions> = {}) {
+  const outcomes: Outcomes = {};
+  const consume = new ConsumeWagerMessageUseCase(uow, new ProcessWagerTransactionUseCase(uow));
+  const consumer = new SqsWagerConsumer(q.sqs, consume, {
+    queueUrl: q.queueUrl,
+    deadLetterQueueUrl: q.dlqUrl,
+    pollers: 1,
+    waitTimeSeconds: 1,
+    transientBackoffBaseSeconds: 1,
+    transientBackoffMaxSeconds: 2,
+    shutdownGraceMs: 10_000,
+    observer: { onOutcome: (o) => (outcomes[o] = (outcomes[o] ?? 0) + 1) },
+    ...extra,
+  });
+  return { consumer, outcomes };
+}
+
+/** Mensagem de BET pronta para a fila. */
+function betMessage(wallet: { id: string; playerId: string }, amount = '25.00', messageId?: string) {
+  const c = command(wallet, 'BET', { amount });
+  return { envelope: wagerEnvelope({ ...c, referenceExternalTransactionId: undefined } as never, messageId), command: c };
+}
+
+async function countRows(sql: string, params: unknown[]) {
+  const [row] = await db.orm.em.fork().execute<Array<{ n: string }>>(sql, params);
+  return Number(row?.n ?? 0);
+}
+
+describe('Consumer SQS', () => {
+  test('processa, grava inbox + outbox na mesma transação e só então dá ack', async () => {
+    const q = await createTestQueues('ok');
+    const { consumer, outcomes } = consumerFor(q, app.uow);
+    try {
+      const wallet = await newWallet(app, '100.00');
+      const { envelope } = betMessage(wallet);
+      await send(q.sqs, q.queueUrl, envelope, wallet.id);
+      consumer.start();
+      await eventually(() => statusCounts(db.orm, wallet.id), (c) => c.PROCESSED === 1);
+      await eventually(() => approximateCount(q.sqs, q.queueUrl), (n) => n === 0);
+      expect(await countRows(`select count(*)::text n from inbox_messages where message_id = ?`, [envelope.messageId])).toBe(1);
+      // BET processada: WagerTransactionProcessed + WalletBalanceChanged
+      expect(
+        await countRows(`select count(*)::text n from outbox_messages where payload->>'correlationId' = ?`, [envelope.messageId]),
+      ).toBe(2);
+      expect(outcomes.processed).toBe(1);
+      await expectConsistent(db.orm, wallet.id);
+    } finally {
+      await consumer.stop();
+      await q.destroy();
+    }
+  });
+
+  test('a mesma mensagem entregue 3 vezes: um único débito, as outras são duplicatas', async () => {
+    const q = await createTestQueues('dup');
+    const { consumer, outcomes } = consumerFor(q, app.uow);
+    try {
+      const wallet = await newWallet(app, '100.00');
+      const { envelope } = betMessage(wallet, '30.00');
+      // dedupeIds diferentes: o SQS entrega as três (simula reentrega at-least-once).
+      for (let i = 0; i < 3; i++) await send(q.sqs, q.queueUrl, envelope, wallet.id);
+      consumer.start();
+      await eventually(async () => outcomes, (o) => (o.processed ?? 0) + (o.duplicate ?? 0) === 3);
+      expect(outcomes).toMatchObject({ processed: 1, duplicate: 2 });
+      const { wallet: w } = await expectConsistent(db.orm, wallet.id);
+      expect(w.balance.toJSON().amount).toBe('70.00');
+    } finally {
+      await consumer.stop();
+      await q.destroy();
+    }
+  });
+
+  test('worker morto depois do commit e antes do ack: reentrega não duplica', async () => {
+    const q = await createTestQueues('crash');
+    let crashes = 0;
+    const { consumer, outcomes } = consumerFor(q, app.uow, {
+      // Primeira vez: simula a queda entre o COMMIT e o DeleteMessage.
+      beforeAck: async () => {
+        if (crashes++ === 0) throw new Error('simulated crash before ack');
+      },
+    });
+    try {
+      const wallet = await newWallet(app, '100.00');
+      const { envelope } = betMessage(wallet, '40.00');
+      await send(q.sqs, q.queueUrl, envelope, wallet.id);
+      consumer.start();
+      await eventually(async () => outcomes, (o) => o.duplicate === 1, 20_000);
+      await eventually(() => approximateCount(q.sqs, q.queueUrl), (n) => n === 0);
+      expect(outcomes.processed).toBe(1);
+      const { wallet: w } = await expectConsistent(db.orm, wallet.id);
+      expect(w.balance.toJSON().amount).toBe('60.00');
+    } finally {
+      await consumer.stop();
+      await q.destroy();
+    }
+  });
+
+  test('falha transitória: a mensagem volta e é processada depois', async () => {
+    const q = await createTestQueues('transient');
+    let failuresLeft = 2;
+    const flaky: UnitOfWork = {
+      run: (work) => {
+        if (failuresLeft-- > 0) return Promise.reject(new TransientInfrastructureError('DATABASE_UNAVAILABLE'));
+        return app.uow.run(work);
+      },
+    };
+    const { consumer, outcomes } = consumerFor(q, flaky);
+    try {
+      const wallet = await newWallet(app, '100.00');
+      await send(q.sqs, q.queueUrl, betMessage(wallet).envelope, wallet.id);
+      consumer.start();
+      await eventually(() => statusCounts(db.orm, wallet.id), (c) => c.PROCESSED === 1, 20_000);
+      expect(outcomes.transient).toBe(2);
+      expect(await approximateCount(q.sqs, q.dlqUrl)).toBe(0);
+    } finally {
+      await consumer.stop();
+      await q.destroy();
+    }
+  });
+
+  test('falha transitória que nunca passa: depois de maxReceiveCount o SQS manda para a DLQ', async () => {
+    const q = await createTestQueues('exhaust', { maxReceiveCount: 2 });
+    const broken: UnitOfWork = { run: () => Promise.reject(new TransientInfrastructureError('DATABASE_UNAVAILABLE')) };
+    const { consumer } = consumerFor(q, broken);
+    try {
+      const wallet = await newWallet(app, '100.00');
+      await send(q.sqs, q.queueUrl, betMessage(wallet).envelope, wallet.id);
+      consumer.start();
+      const dlq = await eventually(() => receiveAll(q.sqs, q.dlqUrl, 1), (m) => m.length === 1, 25_000);
+      expect(JSON.parse(dlq[0]!.Body!).type).toBe('WagerTransactionRequested');
+      expect(await statusCounts(db.orm, wallet.id)).toEqual({});
+    } finally {
+      await consumer.stop();
+      await q.destroy();
+    }
+  });
+
+  test('erro permanente vai direto para a DLQ com o motivo; nada é gravado', async () => {
+    const q = await createTestQueues('permanent');
+    const { consumer, outcomes } = consumerFor(q, app.uow);
+    try {
+      const wallet = await newWallet(app, '100.00');
+      await send(q.sqs, q.queueUrl, '{ not json', 'g1');
+      await send(q.sqs, q.queueUrl, wagerEnvelope({ ...command(wallet, 'OPENING') } as never), wallet.id);
+      await send(
+        q.sqs,
+        q.queueUrl,
+        wagerEnvelope({ ...command(wallet, 'BET', { walletId: '01900000-0000-7000-8000-000000000000' }) } as never),
+        'g3',
+      );
+      consumer.start();
+      await eventually(async () => outcomes, (o) => o['dead-letter'] === 3);
+      const dlq = await receiveAll(q.sqs, q.dlqUrl);
+      expect(dlq.map((m) => m.MessageAttributes?.failureCode?.StringValue).sort()).toEqual([
+        'INVALID_ARGUMENT',
+        'INVALID_ARGUMENT',
+        'WALLET_NOT_FOUND',
+      ]);
+      await eventually(() => approximateCount(q.sqs, q.queueUrl), (n) => n === 0);
+      expect(await statusCounts(db.orm, wallet.id)).toEqual({});
+    } finally {
+      await consumer.stop();
+      await q.destroy();
+    }
+  });
+
+  test('rejeição por regra de negócio: ack, sem DLQ', async () => {
+    const q = await createTestQueues('business');
+    const { consumer } = consumerFor(q, app.uow);
+    try {
+      const wallet = await newWallet(app, '10.00');
+      await send(q.sqs, q.queueUrl, betMessage(wallet, '50.00').envelope, wallet.id);
+      consumer.start();
+      await eventually(() => statusCounts(db.orm, wallet.id), (c) => c.REJECTED === 1);
+      await eventually(() => approximateCount(q.sqs, q.queueUrl), (n) => n === 0);
+      expect(await approximateCount(q.sqs, q.dlqUrl)).toBe(0);
+    } finally {
+      await consumer.stop();
+      await q.destroy();
+    }
+  });
+
+  test('atomicidade: falha no último passo desfaz transação, saldo, ledger e inbox', async () => {
+    const q = await createTestQueues('atomic');
+    let failOnce = true;
+    // Quebra a gravação da outbox (o último passo) uma vez: a transação inteira volta.
+    const faulty: UnitOfWork = {
+      run: (work) =>
+        app.uow.run((repos: TransactionalRepositories) =>
+          work({
+            ...repos,
+            outbox: {
+              ...repos.outbox,
+              add: async (m) => {
+                if (failOnce) {
+                  failOnce = false;
+                  throw new TransientInfrastructureError('DATABASE_UNAVAILABLE');
+                }
+                return repos.outbox.add(m);
+              },
+            },
+          }),
+        ),
+    };
+    const { consumer, outcomes } = consumerFor(q, faulty);
+    try {
+      const wallet = await newWallet(app, '100.00');
+      const { envelope } = betMessage(wallet, '10.00');
+      await send(q.sqs, q.queueUrl, envelope, wallet.id);
+      consumer.start();
+      await eventually(async () => outcomes, (o) => o.transient === 1);
+      // Depois da falha e antes da nova entrega: nada daquela tentativa ficou no banco.
+      expect(await statusCounts(db.orm, wallet.id)).toEqual({});
+      expect(await countRows(`select count(*)::text n from inbox_messages where message_id = ?`, [envelope.messageId])).toBe(0);
+      const { wallet: w } = await expectConsistent(db.orm, wallet.id);
+      expect(w.balance.toJSON().amount).toBe('100.00');
+      // Na reentrega, tudo é gravado junto.
+      await eventually(() => statusCounts(db.orm, wallet.id), (c) => c.PROCESSED === 1, 20_000);
+      expect(await countRows(`select count(*)::text n from inbox_messages where message_id = ?`, [envelope.messageId])).toBe(1);
+    } finally {
+      await consumer.stop();
+      await q.destroy();
+    }
+  });
+
+  test('stop(): termina a mensagem em andamento, devolve as não iniciadas e não busca mais', async () => {
+    const q = await createTestQueues('shutdown');
+    let releaseFirst!: () => void;
+    const firstInProgress = new Promise<void>((r) => (releaseFirst = r));
+    let firstStarted!: () => void;
+    const started = new Promise<void>((r) => (firstStarted = r));
+    let calls = 0;
+    const slow = consumerFor(q, app.uow, {
+      maxMessages: 10,
+      beforeAck: async () => {
+        if (calls++ === 0) {
+          firstStarted();
+          await firstInProgress; // mensagem em andamento durante o stop
+        }
+      },
+    });
+    try {
+      const wallet = await newWallet(app, '100.00');
+      for (let i = 0; i < 3; i++) await send(q.sqs, q.queueUrl, betMessage(wallet, '1.00').envelope, wallet.id);
+      slow.consumer.start();
+      await started;
+      const stopping = slow.consumer.stop();
+      await Bun.sleep(300);
+      releaseFirst();
+      await stopping;
+      // Só a primeira foi feita por este consumer; ele não pegou mais nada depois do stop.
+      expect(slow.outcomes.processed).toBe(1);
+      expect((await statusCounts(db.orm, wallet.id)).PROCESSED).toBe(1);
+
+      // Outra instância assume as que foram devolvidas.
+      const next = consumerFor(q, app.uow);
+      next.consumer.start();
+      await eventually(() => statusCounts(db.orm, wallet.id), (c) => c.PROCESSED === 3, 20_000);
+      await next.consumer.stop();
+      const { wallet: w } = await expectConsistent(db.orm, wallet.id);
+      expect(w.balance.toJSON().amount).toBe('97.00');
+    } finally {
+      await q.destroy();
+    }
+  });
+});

@@ -5,6 +5,8 @@ import { Wallet } from '../../domain/wallet/wallet.ts';
 import { WagerTransaction } from '../../domain/wagering/wager-transaction.ts';
 import { UniqueViolationError, WalletAlreadyExistsError } from '../errors.ts';
 import { systemClock, type Clock, type UnitOfWork } from '../ports/unit-of-work.ts';
+import { recordStatusEvents } from './wager-settlement.ts';
+import type { RequestContext } from './process-wager-transaction.ts';
 
 export interface CreateWalletCommand {
   playerId: string;
@@ -33,14 +35,15 @@ export class CreateWalletUseCase {
     private readonly clock: Clock = systemClock,
   ) {}
 
-  async execute(command: CreateWalletCommand): Promise<WalletView> {
+  async execute(command: CreateWalletCommand, context: RequestContext = {}): Promise<WalletView> {
     const playerId = requireNonEmpty(command.playerId, 'playerId');
     const initialBalance = Money.from(command.initialBalance);
     const at = this.clock();
     const walletId = newId(at.getTime());
 
     try {
-      return await this.uow.run(async ({ wallets, transactions, ledger }) => {
+      return await this.uow.run(async (repos) => {
+        const { wallets, transactions, ledger } = repos;
         if (await wallets.findByPlayerAndCurrency(playerId, initialBalance.currency)) {
           throw new WalletAlreadyExistsError(playerId, initialBalance.currency);
         }
@@ -60,6 +63,11 @@ export class CreateWalletUseCase {
           opening.markProcessed(undefined, at);
           await transactions.insert(opening, at, wallet.balance);
           await ledger.insert(openingEntry);
+          // Abertura também é mudança de saldo: eventos na mesma transação.
+          await recordStatusEvents(repos, opening, wallet, openingEntry, wallet.balance, {
+            correlationId: context.correlationId ?? opening.id,
+            causationId: context.causationId,
+          }, at);
         }
         return toWalletView(wallet);
       });

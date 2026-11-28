@@ -157,6 +157,37 @@ export class PgWagerTransactionRepository implements WagerTransactionRepository 
     });
     return count > 0;
   }
+
+  async scheduleReferenceRetry(transactionId: string, attempts: number, nextAttemptAt: Date): Promise<void> {
+    await this.em.execute(
+      `update wager_transactions
+          set reference_attempts = ?, next_reference_attempt_at = ?
+        where id = ? and status = 'PENDING_REFERENCE'`,
+      [attempts, nextAttemptAt, transactionId],
+    );
+  }
+
+  async claimDueReferenceRetries(
+    now: Date,
+    leaseUntil: Date,
+    limit: number,
+  ): Promise<Array<{ id: string; attempts: number }>> {
+    // SKIP LOCKED: duas instâncias rodando o worker pegam pendências diferentes.
+    // O "lease" empurra o próximo horário: se este worker morrer, a pendência
+    // volta a vencer depois do lease e outra instância assume.
+    const rows = await this.em.execute<Array<{ id: string; reference_attempts: number }>>(
+      `update wager_transactions t
+          set next_reference_attempt_at = ?
+         from (select id from wager_transactions
+                where status = 'PENDING_REFERENCE' and next_reference_attempt_at <= ?
+                order by next_reference_attempt_at
+                limit ? for update skip locked) due
+        where t.id = due.id
+        returning t.id, t.reference_attempts`,
+      [leaseUntil, now, limit],
+    );
+    return rows.map((r) => ({ id: r.id, attempts: r.reference_attempts }));
+  }
 }
 
 export class PgLedgerRepository implements LedgerRepository {

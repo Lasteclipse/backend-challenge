@@ -1,9 +1,17 @@
-import type { LedgerRepository, WagerTransactionRepository, WalletRepository } from './repositories.ts';
+import type {
+  InboxRepository,
+  LedgerRepository,
+  OutboxRepository,
+  WagerTransactionRepository,
+  WalletRepository,
+} from './repositories.ts';
 
 export interface TransactionalRepositories {
   wallets: WalletRepository;
   transactions: WagerTransactionRepository;
   ledger: LedgerRepository;
+  outbox: OutboxRepository;
+  inbox: InboxRepository;
 }
 
 /**

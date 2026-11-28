@@ -13,6 +13,7 @@ import {
   PgWagerTransactionRepository,
   PgWalletRepository,
 } from './pg-repositories.ts';
+import { PgInboxRepository, PgOutboxRepository } from './pg-messaging-repositories.ts';
 
 export interface PgUnitOfWorkOptions {
   /**
@@ -61,6 +62,8 @@ export class PgUnitOfWork implements UnitOfWork {
           wallets: new PgWalletRepository(em),
           transactions: new PgWagerTransactionRepository(em),
           ledger: new PgLedgerRepository(em),
+          outbox: new PgOutboxRepository(em),
+          inbox: new PgInboxRepository(em),
         });
       });
     } catch (err) {

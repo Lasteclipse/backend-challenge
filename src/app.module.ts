@@ -16,6 +16,7 @@ import { WageringController } from './interfaces/http/wagering.controller.ts';
 import { HttpErrorFilter } from './interfaces/http/http-error.filter.ts';
 import { ProviderAuthGuard } from './interfaces/http/provider-auth.guard.ts';
 import { UNIT_OF_WORK } from './interfaces/http/tokens.ts';
+import { MessagingRuntime } from './infrastructure/messaging/messaging-runtime.ts';
 
 /** Divergência de reconciliação: log estruturado (a métrica entra na etapa de observabilidade). */
 const reconciliationObserver = {
@@ -56,6 +57,7 @@ const reconciliationObserver = {
       useFactory: (uow: UnitOfWork) => new ReconcileWalletUseCase(uow, reconciliationObserver),
       inject: [UNIT_OF_WORK],
     },
+    MessagingRuntime,
   ],
 })
 export class AppModule implements OnApplicationShutdown {
