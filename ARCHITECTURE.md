@@ -507,6 +507,21 @@ Taxonomia de `failureCode` (implementada em `src/domain/wagering/failure-code.ts
 
 O trigger é deferred porque, dentro da transação, a wallet é atualizada antes do lançamento ser inserido: a verificação precisa esperar as duas escritas.
 
+**Ledger de partidas dobradas** (opcional do enunciado, seção 6.4; migration `DoubleEntryJournal`). `wallet_ledger_entries` continua sendo o extrato de cada carteira. Cada lançamento ganha **duas postagens** em `journal_postings`: a perna da carteira (`wallet:<id>`, mesmo valor e sinal do lançamento) e a perna da casa, com sinal oposto. A casa usa `house:funding` na abertura de saldo e `house:wagering` nas apostas (recebe a BET; paga WIN, REFUND e ROLLBACK).
+
+| Garantia | Como o banco aplica |
+|---|---|
+| Duas pernas, soma zero, perna da carteira = lançamento | *constraint trigger* deferred no `COMMIT`, disparado pelo lançamento e por cada postagem: ninguém pendura uma terceira perna depois |
+| Uma perna por conta e lançamento | `UNIQUE (ledger_entry_id, account)` |
+| Imutável | triggers recusam `UPDATE`, `DELETE` e `TRUNCATE`; o papel `wager_app` só tem `SELECT`/`INSERT` |
+| Conta válida, valor nunca zero | `CHECK` no formato da conta e `amount <> 0` |
+
+O domínio monta as pernas (`JournalEntry.forWalletMovement`, que confere a soma na factory), e o repositório grava lançamento e pernas juntos. A assinatura `ledger.insert(entry, counterAccount)` exige a contraparte, então o compilador aponta qualquer lugar que a esqueça.
+
+**Duas provas globais** aparecem no `GET /ledger/trial-balance` (balancete) e no helper que todo teste de integração chama no fim: (1) a soma de todas as postagens de uma moeda é zero; (2) a conta das carteiras é igual à soma dos saldos guardados. As duas somas saem de **um único comando SQL**, num só snapshot, para um commit concorrente não gerar divergência falsa. A reconciliação por carteira ganhou o campo `doubleEntry`. A migration fez o backfill dos 122.037 lançamentos que já existiam na stack: 244.074 postagens, soma 0,00.
+
+Achado ao testar: a conta da casa soma muitas carteiras, e esse total pode passar do limite de `numeric(20,2)` de uma conta individual (um teste cria carteiras perto do saldo máximo). Por isso o balancete soma em `numeric` sem limite, e o `Money` ganhou a factory `fromAggregate` para totais: exata, com sinal e sem o limite de dígitos da entrada de contrato.
+
 **Paginação do ledger** usa a `wallet_version` como cursor: ela é única, nunca muda e segue a ordem exata dos lançamentos, então a página é estável mesmo com lançamentos novos chegando. A primeira versão usava o id (UUIDv7) e falhou no teste: dois lançamentos no mesmo milissegundo saíam fora de ordem.
 
 Migrations versionadas e reversíveis (`up` e `down`) pelo MikroORM, aplicadas pelo container `migrate` antes das réplicas subirem:
@@ -520,6 +535,8 @@ Migrations versionadas e reversíveis (`up` e `down`) pelo MikroORM, aplicadas p
 | `Migration20261129130000_AppRole` | papel `wager_app` com privilégio mínimo |
 | `Migration20261129140000_ImmutableRecords` | transação decidida e identidade da wallet imutáveis (triggers de guarda) |
 | `Migration20261129150000_AppColumnPrivileges` | `UPDATE` do papel `wager_app` só nas colunas operacionais (sem reescrever eventos da outbox nem a inbox) |
+| `Migration20261129160000_DoubleEntryJournal` | livro de partidas dobradas, com triggers e backfill dos lançamentos existentes |
+| `Migration20261129170000_OutboxTraceContext` | `trace_parent` na outbox, para ligar a publicação ao trace de origem (seção 14) |
 
 O schema evoluiu com migrations novas, nunca editando uma já commitada.
 
@@ -548,6 +565,8 @@ O schema evoluiu com migrations novas, nunca editando uma já commitada.
 | 2 | `sqs-init` | cria a fila FIFO, a DLQ (redrive após 5 entregas) e a fila de eventos `wager-events.fifo`, e termina |
 | 3 | `app` ×3 | réplicas com API, consumer, publisher da outbox e worker de pendências (`WORKERS_ENABLED=true`) |
 | 4 | `nginx` | porta 3000; distribui o HTTP entre as réplicas |
+
+**Dois pools de conexão por réplica.** A API usa até 10 conexões; os workers (consumer, publisher da outbox e worker de pendências) usam um pool **próprio**, de até 4 (`WORKER_DB_POOL_SIZE`). Com um pool só, o teste de carga mostrou o publisher esperando conexão atrás das requisições HTTP: com 200 usuários, a outbox chegou a 10.298 eventos pendentes e 14,6 s de lag. Separados, o lag ficou abaixo de 1,5 s nas mesmas condições ([docs/LOAD_TEST.md](docs/LOAD_TEST.md), rodada 7). Cada pool aparece com seu `application_name` (`wagering-api`, `wagering-workers`) em `pg_stat_activity`, e o `e2e-check` confere isso na stack. Total por réplica: 14 conexões; com 3 réplicas, 42, bem abaixo das 100 do PostgreSQL padrão. No shutdown, o pool dos workers só fecha depois que os três param.
 
 **Por que 3 réplicas:** o desafio exige correção com três ou mais instâncias. Com uma só, locks e caches em memória parecem funcionar; com três, quebram, o que força as garantias para o banco. Com três também dá para derrubar uma e ainda ter duas disputando. O número muda com `docker compose up -d --scale app=N`.
 
@@ -617,20 +636,78 @@ As rotas entram nas métricas pelo **padrão** (`/wallets/:walletId`), não pela
 
 `/health/live` só confirma que o processo responde; `/health/ready` confere PostgreSQL e SQS (503 quando um deles cai). Ver seção 13.
 
+### Traces (OpenTelemetry + Jaeger)
+
+Opcional do enunciado. A instrumentação é **manual**, com o SDK do OpenTelemetry (`src/infrastructure/observability/tracing.ts`), nos pontos que explicam para onde vai o tempo; a auto-instrumentação de módulos funciona mal no Bun. Os traces vão por OTLP/HTTP para o Jaeger ([localhost:16686](http://localhost:16686)).
+
+| Span | Onde | Por quê |
+|---|---|---|
+| `POST /wagering/transactions` (SERVER) | middleware HTTP, envolvendo inclusive a validação do JWT | continua o `traceparent` do cliente e devolve `X-Trace-Id` |
+| `db.transaction` (CLIENT) | `PgUnitOfWork.run` | inclui a espera por conexão do pool: o gargalo do teste de carga aparece aqui |
+| `wallet.lock` | `SELECT … FOR UPDATE` da wallet | hot wallet vira uma barra comprida, com o `wallet.id` |
+| `sqs.consume wager-transactions` (CONSUMER) | consumer | continua o trace do produtor, se a mensagem trouxer `traceparent` |
+| `outbox.publish` (PRODUCER) | publisher | um por envio ao SQS, com **link** para cada requisição que gerou os eventos |
+| `reference.retry` | worker de pendências | um span por retentativa |
+
+**O contexto atravessa a outbox.** Ao gravar um evento, o repositório guarda o `traceparent` de quem o gerou (coluna `trace_parent`, migration `OutboxTraceContext`). O publisher liga o span de publicação a essa origem e propaga o `traceparent` como atributo da mensagem SQS. Assim, a requisição HTTP e a publicação do evento, segundos depois e talvez em outra réplica, aparecem relacionadas, e quem consome os eventos continua o mesmo trace. O domínio não sabe de tracing: o valor fica num `WeakMap` da infraestrutura.
+
+**O cliente não decide o que é registrado:** o sampler padrão do OpenTelemetry respeita a flag `sampled` do `traceparent` recebido, e um cliente que mandasse `...-00` faria o serviço não registrar a própria requisição. O sampler é `AlwaysOn`: o serviço registra sempre, e um teste manda a flag 00 e confere que o trace existe.
+
+**Sem ruído:** publisher e worker consultam o banco várias vezes por segundo em cada réplica. Esses polls rodam com o tracing suprimido, e um span só nasce quando há trabalho. Um teste prova que 5 polls vazios não geram nenhum span.
+
+**Sem dados sensíveis:** como nos logs, nenhum valor, saldo ou `playerId` nos spans (o teste faz uma aposta de 37.45 e procura o valor e o saldo em todos os atributos). Cada linha de log ganhou o `traceId`, ligando log e trace.
+
+**Desligado por padrão:** sem `OTEL_EXPORTER_OTLP_ENDPOINT`, a API do OpenTelemetry é no-op. No shutdown, os spans do buffer são enviados (*flush*), sem desligar o provider global. Esse detalhe saiu de um teste: desligar o provider ao fechar uma app derrubava o tracing do processo inteiro.
+
+### Dashboard e alertas (Prometheus + Grafana)
+
+- **Prometheus** ([localhost:9090](http://localhost:9090)) coleta o `/metrics` de **cada** réplica, descobertas pelo DNS do Docker (`dns_sd`); `--scale app=N` aparece sozinho.
+- **Grafana** ([localhost:3001](http://localhost:3001)) sobe com os datasources (Prometheus e Jaeger) e o painel "Wagering Processor" provisionados (`docker/grafana`, gerado por `scripts/build-dashboard.ts`). São 12 painéis, na ordem das perguntas da operação: o dinheiro fecha? algo travou (DLQ, outbox lag, réplicas no ar)? está processando, e com que latência? há disputa por carteira? Depois, duplicatas, retentativas e status HTTP.
+- **6 alertas** (`docker/prometheus/alerts.yml`), cada um com runbook: divergência de reconciliação (crítico, na hora), mensagens na DLQ por 1 min, outbox lag acima de 30 s por 2 min, conflitos de lock, mais de 1% de 5xx por 5 min e réplica fora.
+- **Os alertas têm testes de unidade** (`alerts.test.yml`, rodados pelo `promtool`): séries fictícias, e o que deve disparar e quando. Por exemplo, a DLQ com mensagens não alerta aos 30 s, só depois de 1 min. Contraprova: subir o limite do outbox lag para 60 s faz o teste falhar.
+
 ## 15. Autenticação
 
-**Status:** não implementada, por decisão; ponto de extensão no código.
+**Status:** implementada e testada, com Keycloak como Identity Provider (opcional do enunciado, seção 2). Não há tabela de usuários nem senha na aplicação: quem emite e revoga credenciais é o IdP.
 
-**Decisão:** a autenticação não pontua no desafio, e o enunciado pede que ela não dispute tempo com correção financeira, concorrência e idempotência. O tempo foi para essas garantias. Integrar um Identity Provider de verdade (Keycloak no compose, realm, clients e validação de JWT) é trabalho bem delimitado, mas não muda nenhuma das garantias avaliadas.
+**Desenho:**
 
-O ponto de extensão já existe: `ProviderAuthGuard` (no-op, aplicado a todos os controllers de negócio, fora dos health checks e do `/metrics`) e a porta `ProviderIdentityPort`, em `src/interfaces/http/provider-auth.guard.ts`. Desenho para a implementação real:
+- **Keycloak** no compose, com o realm `wagering` importado na subida (`docker/keycloak/wagering-realm.json`, gerado por `scripts/build-realm.ts`). Um *client* por provedor de jogo (`provider-a`, `provider-b`) e o client `backoffice`, todos no fluxo **client credentials** (máquina para máquina).
+- **Claims:** cada client de provedor tem um mapper fixo que põe `provider_id` no token; o `backoffice` tem o papel de realm `operator`. Todos os tokens levam a audiência `wagering-api`.
+- **Validação** (`src/infrastructure/auth/jwt-identity-verifier.ts`, biblioteca `jose`): assinatura **só RS256** pela chave pública do realm (JWKS em cache, buscado de novo quando aparece um `kid` desconhecido, o que cobre rotação de chave), emissor, audiência e validade, com 5 s de tolerância de relógio.
+- **Emissor fixo** (`KC_HOSTNAME`): o token tem o mesmo `iss` pedido de dentro da rede Docker ou do host.
 
-- Keycloak como Identity Provider, um *client* por provedor de jogo, fluxo *client credentials*;
-- o provedor envia `Authorization: Bearer <token>`;
-- o guard valida o token e confere que o `providerId` do corpo é o mesmo do token, para um provedor não enviar operações em nome de outro;
-- health checks ficam abertos; mensagens da fila são canal interno confiável, mas o `providerId` delas passa pelas mesmas validações de domínio.
+**Regras de acesso** (`@Authorize` em cada rota, conferido pelo `ProviderAuthGuard`):
 
-O que mudaria no código: um adaptador `KeycloakProviderIdentity` implementando a porta (validação do JWT pela chave pública do realm, via JWKS), o guard devolvendo 401 sem identidade e 403 com `providerId` divergente, e um serviço `keycloak` no compose com o realm importado na subida. Nenhuma mudança em domínio, casos de uso ou persistência.
+| Rota | Quem |
+|---|---|
+| `POST /wallets`, `POST /wallets/:id/reconciliation`, `GET /ledger/trial-balance` | operador |
+| `GET /wallets/:id` | operador ou provedor |
+| `GET /wallets/:id/ledger` | operador: o extrato lista as transações de **todos** os provedores da carteira, com valores, e um provedor não pode ver o que outro fez |
+| `POST /wagering/transactions` | provedor, e só com o **próprio** `providerId` no corpo (senão 403 `PROVIDER_MISMATCH`, e nada é gravado) |
+| `GET /wagering/transactions/:id` | operador, ou o provedor dono; transação de outro provedor responde **404**, para não revelar que o id existe |
+| `GET /providers/:providerId/...` | operador, ou o próprio provedor (senão 403) |
+| `/health/*`, `/metrics` | abertos (o `/metrics` não passa pelo nginx) |
+
+**Erros:** sem token válido → 401 com `WWW-Authenticate: Bearer`; papel errado → 403; **IdP inacessível → 503 com `Retry-After`**, e não 401. O problema não é do cliente, e reenviar depois é seguro. Cada recusa conta em `auth_failures_total{reason}` (`missing_token`, `invalid_token`, `forbidden_role`, `provider_mismatch`), o que deixa visível uma enxurrada de tokens inválidos.
+
+**Só access token:** além da audiência (que já barra ID token e refresh token do Keycloak), o claim `typ` tem de ser `Bearer`.
+
+**`kid` desconhecido não vira ataque ao IdP:** o JWKS só é buscado de novo, no máximo, uma vez a cada 30 s. Tokens com `kid` aleatório não fazem a aplicação martelar o Keycloak.
+
+**Limitação de modelo:** um provedor autenticado pode apostar na carteira de qualquer jogador cujo `walletId` e `playerId` ele conheça, porque o modelo do enunciado não liga jogador a provedor. Num sistema real, a operação emitiria um token de sessão de jogo amarrando jogador e provedor, e a aposta teria de apresentá-lo.
+
+**Fila:** continua canal interno confiável, como o enunciado define, sem token. O `providerId` das mensagens passa pelas mesmas validações de domínio.
+
+**Seguro por padrão:** sem `AUTH_MODE`, vale `oidc`, e a aplicação não sobe sem `OIDC_ISSUER` e `OIDC_JWKS_URL`. `AUTH_MODE=disabled` existe só para desenvolvimento e para os testes que cobrem as regras da API, e avisa no log.
+
+**Provas:**
+
+| Onde | O quê |
+|---|---|
+| `api.test.ts`, seção "Autenticação OIDC" | IdP de teste: chave RSA gerada no teste, JWKS numa porta local e tokens assinados de verdade, com os mesmos claims do Keycloak. 12 casos: sem token; 6 tokens inválidos (outra chave, expirado, outro emissor, outra audiência, `alg: none`, lixo); papéis; provedor agindo por outro, sem débito; 404 entre provedores; token sem papel; IdP fora → 503 |
+| `scripts/e2e-check.ts` | o realm real: tokens dos 3 clients, segredo errado recusado e as mesmas regras pelo nginx |
+| Contraprovas | sem a checagem de provedor, 1 teste falha; sem a checagem de papel, 2 falham |
 
 ## 16. Revisão de brechas
 
@@ -694,9 +771,11 @@ Bateria depois das correções: suíte completa (397 testes) rodada 3 vezes segu
 
 ## 17. Limitações conhecidas
 
-- **Sem autenticação** (seção 15): qualquer cliente que alcance `localhost:3000` consegue chamar a API.
+- **Keycloak em modo de desenvolvimento** (`start-dev`, banco em memória, admin/admin, segredos `<client>-secret`): reiniciar o container recria o realm a partir do arquivo. Em produção: Keycloak com banco próprio, segredos num cofre, TLS e rotação de segredos.
+- **Sem limite de taxa por provedor** (*rate limiting*): com a identidade autenticada, o próximo passo natural é um limite por `provider_id`, no nginx ou na aplicação.
+- **Jaeger all-in-one** guarda os traces em memória, e não há amostragem (todo trace é registrado). Em produção: armazenamento próprio e amostragem por taxa.
 - **Lock pessimista por wallet** serializa as operações de uma mesma carteira. Para o padrão de uso (um jogador fazendo apostas em sequência), a espera é curta e medida em `wallet_lock_wait_seconds`. Uma carteira com centenas de operações por segundo, como uma conta de house ou jackpot compartilhada, viraria gargalo; nesse caso, o caminho seria particionar o saldo (sub-wallets) ou mudar para update condicionado.
-- **Métricas por instância**, em memória: um reinício zera os contadores daquela réplica. É o comportamento esperado pelo Prometheus, que trata o reset no `rate()`. Não há dashboard; as métricas estão prontas para um.
+- **Métricas por instância**, em memória: um reinício zera os contadores daquela réplica. É o comportamento esperado pelo Prometheus, que trata o reset no `rate()`.
 - **Eventos publicados em fila SQS** (`wager-events.fifo`) e não num tópico SNS com várias assinaturas. Para vários consumidores independentes, o próximo passo seria SNS com uma fila por consumidor.
 - **Entrega dos eventos é pelo menos uma vez**: em caso de queda entre o envio e a marcação, o mesmo evento sai de novo. O consumidor final deduplica pelo `eventId` (o FIFO ajuda por 5 minutos com o `MessageDeduplicationId`, mas não é a garantia).
 - **Uma moeda por carteira**: o modelo é multi-moeda e os conflitos de moeda são testados, mas conversão entre moedas está fora de escopo.

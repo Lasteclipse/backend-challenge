@@ -146,6 +146,23 @@ A terceira revisão adicionou triggers de guarda `BEFORE UPDATE` em `wallets` e 
 
 **Achado: a outbox atrasa em saturação sustentada.** Na rodada 3 (200 usuários por 30 s), o lag máximo foi 5,6 s; dobrando a duração, chegou a 17 s e continuava subindo. Não é o publisher que é lento: ele esvazia 10.700 eventos em 4 s (~2.600/s) assim que a carga para. Durante a carga, ele espera por uma conexão do mesmo pool de 10 que as requisições HTTP disputam. Nenhum evento se perde, e o atraso some quando a carga cai, mas, sob saturação contínua, ele cresce sem limite. Correção: pool próprio para os workers (próximo passo 3).
 
+### Rodada 7: pool de conexões próprio para os workers (A/B)
+
+A correção do achado da rodada 6: os workers ganharam um pool de conexões próprio (4 por réplica), separado do da API (10). A/B com 200 usuários virtuais, 500 carteiras, 60 s + 30 s, **duas rodadas de cada lado**, alternando a versão. A única diferença entre os lados é `messaging-runtime.ts`.
+
+| Métrica | Pool único, A1 | Pool único, A2 | Pool próprio, B1 | Pool próprio, B2 |
+|---|---|---|---|---|
+| Throughput (distribuído) | 365,8 req/s | 347,7 req/s | 337,8 req/s | 332,9 req/s |
+| Outbox: pendentes no pico (distribuído) | 1.000 | **10.298** | 220 | 748 |
+| Outbox lag máximo (distribuído) | 1,60 s | **14,64 s** | 0,54 s | 1,36 s |
+| Outbox lag máximo (hot wallet) | 4,12 s | 4,01 s | 0,48 s | 0,41 s |
+| Taxa de erro / carteiras consistentes | 0% / 501 de 501 | 0% / 501 de 501 | 0% / 501 de 501 | 0% / 501 de 501 |
+
+- **O problema é intermitente com pool único:** a A1 não reproduziu a rodada 6 (1,6 s), e a A2 sim (14,6 s). Por isso duas rodadas de cada lado: uma medição só de cada teria contado uma história errada.
+- **Com pool próprio, o lag ficou abaixo de 1,5 s nas duas rodadas**, e o pico de pendentes caiu de até 10 mil para menos de mil. Na hot wallet, o lag máximo caiu de ~4 s para ~0,5 s nas quatro medições.
+- **Custo:** o throughput da API ficou uns 5% menor (335 contra 357 req/s em média). Está dentro da variação do notebook, mas faz sentido: os workers deixam de ficar sem conexão e passam a usar banco e CPU de forma contínua, em vez de esperar a API folgar.
+- A cauda de latência da hot wallet (p99 entre 6 e 9,6 s com 200 usuários) apareceu dos dois lados e não depende do pool. É a fila no lock de uma carteira só, já analisada abaixo.
+
 ## Análise
 
 **Correção sob carga.** Nas três rodadas, cerca de 25 mil operações, todas as 201 carteiras reconciliaram com o ledger, sem nenhum erro 5xx e sem nenhum conflito de concorrência. Os reenvios (2.200 no total) foram todos respondidos como replay, sem débito duplicado.
@@ -164,5 +181,5 @@ A terceira revisão adicionou triggers de guarda `BEFORE UPDATE` em `wallets` e 
 
 1. **Menos idas e voltas por transação:** juntar os três `SET LOCAL` num só comando e as duas consultas de idempotência numa só (por key **ou** id externo). Ganho direto em latência e throughput.
 2. **Pool por réplica dimensionado com o banco:** medir com 20 a 30 conexões por réplica, observando `wallet_lock_wait_seconds` e a CPU do PostgreSQL.
-3. **Publisher dedicado (confirmado pela rodada 6):** separar o publisher da outbox das réplicas que atendem tráfego, ou dar a ele um pool próprio, para o lag não crescer quando a API satura.
+3. **~~Publisher dedicado~~ feito na rodada 7:** os workers ganharam pool próprio, e o lag deixou de crescer com a API saturada. O próximo passo, se a carga crescer mais, seria rodar os workers em réplicas separadas das que atendem HTTP.
 4. **Hot wallets:** se aparecerem carteiras compartilhadas de alto volume, particionar o saldo em sub-carteiras.

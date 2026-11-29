@@ -1,3 +1,5 @@
+import { SendMessageCommand } from '@aws-sdk/client-sqs';
+import { newTraceparent, spansOfTrace, testTracing } from '../support/tracing.ts';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import type { UnitOfWork, TransactionalRepositories } from '../../../src/application/ports/unit-of-work.ts';
 import { TransientInfrastructureError } from '../../../src/application/errors.ts';
@@ -368,5 +370,38 @@ describe('Inbox: messageId reaproveitado (terceira revisão)', () => {
     const bad = { ...envelope, data: { ...envelope.data, idempotencyKey: 12345 } };
     expect(await consume().execute(JSON.stringify(bad))).toMatchObject({ action: 'dead-letter', code: 'INVALID_ARGUMENT' });
     expect(await statusCounts(db.orm, wallet.id)).toEqual({});
+  });
+});
+
+describe('Tracing no consumer', () => {
+  test('mensagem com traceparent: o consumo continua o trace do produtor, com a transação SQL dentro', async () => {
+    const exporter = testTracing();
+    const q = await createTestQueues('trace');
+    const { consumer } = consumerFor(q, app.uow);
+    try {
+      const wallet = await newWallet(app, '100.00');
+      const { envelope } = betMessage(wallet, '5.00');
+      const { traceparent, traceId, parentSpanId } = newTraceparent();
+      await q.sqs.send(
+        new SendMessageCommand({
+          QueueUrl: q.queueUrl,
+          MessageBody: JSON.stringify(envelope),
+          MessageGroupId: wallet.id,
+          MessageDeduplicationId: envelope.messageId,
+          MessageAttributes: { traceparent: { DataType: 'String', StringValue: traceparent } },
+        }),
+      );
+      consumer.start();
+      const spans = await eventually(async () => spansOfTrace(traceId), (s) => s.some((x) => x.name.startsWith('sqs.consume')));
+      const consume = spans.find((s) => s.name.startsWith('sqs.consume'))!;
+      expect(consume.parentSpanContext?.spanId).toBe(parentSpanId);
+      expect(consume.attributes['messaging.outcome']).toBe('processed');
+      expect(consume.attributes['wallet.id']).toBe(wallet.id);
+      await eventually(async () => spansOfTrace(traceId).map((s) => s.name), (n) => n.includes('wallet.lock'));
+      expect(exporter.getFinishedSpans().length).toBeGreaterThan(0);
+    } finally {
+      await consumer.stop();
+      await q.destroy();
+    }
   });
 });

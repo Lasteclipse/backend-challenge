@@ -1,0 +1,52 @@
+# Alertas do processador de apostas. Cada um diz o que fazer em "runbook".
+groups:
+  - name: wagering
+    rules:
+      - alert: ReconciliationDivergence
+        expr: sum(increase(reconciliation_divergences_total[10m])) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: Saldo materializado diverge do ledger (ou o balancete não fecha)
+          runbook: "Congelar a wallet; comparar POST /wallets/:id/reconciliation e GET /ledger/trial-balance; nunca corrigir saldo à mão."
+
+      - alert: MessagesInDeadLetterQueue
+        expr: max(sqs_dead_letter_queue_messages) > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: Há mensagens na DLQ
+          runbook: "Ler failureCode/failureReason dos atributos; corrigir e reenviar com o mesmo messageId, ou descartar."
+
+      - alert: OutboxLagHigh
+        expr: max(outbox_lag_seconds) > 30
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: Eventos demorando mais de 30 s para sair da outbox
+          runbook: "Ver outbox_publish_failures_total (SQS fora?) e a saturação do pool de conexões (span db.transaction no Jaeger)."
+
+      - alert: WalletLockConflicts
+        expr: sum(rate(wallet_lock_conflicts_total[5m])) > 1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: Mais de 1 conflito de lock por segundo (timeout, deadlock ou version)
+          runbook: "Procurar hot wallet em wallet_lock_wait_seconds e nos spans wallet.lock; o cliente recebe 503 e reenvia."
+
+      - alert: HighServerErrorRate
+        expr: |
+          sum(rate(http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(http_requests_total[5m])), 1e-9) > 0.01
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: Mais de 1% das requisições com erro 5xx
+          runbook: "503 com reason indica banco/IdP fora; 500 é bug: procurar 'unhandled error' nos logs pelo correlationId/traceId."
+
+      - alert: ReplicaDown
+        expr: up{job="wagering"} == 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: Réplica sem responder ao scrape
+          runbook: "docker compose ps / logs da réplica; o nginx já tira a réplica do balanceamento."

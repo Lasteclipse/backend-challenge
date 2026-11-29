@@ -122,3 +122,13 @@ describe('Papel da aplicação: UPDATE só por coluna (quarta revisão)', () => 
     expect(w.balance.toJSON().amount).toBe('70.00');
   });
 });
+
+describe('Papel da aplicação: livro de partidas dobradas', () => {
+  test.each([
+    ['UPDATE', `update journal_postings set amount = amount`],
+    ['DELETE', `delete from journal_postings`],
+    ['TRUNCATE', `truncate journal_postings`],
+  ])('%s nas postagens: permissão negada', async (_, sql) => {
+    await expect(asApp(sql)).rejects.toThrow(/permission denied/);
+  });
+});

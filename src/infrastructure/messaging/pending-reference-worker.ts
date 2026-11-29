@@ -1,3 +1,4 @@
+import { ROOT_CONTEXT, untraced, withSpan } from '../observability/tracing.ts';
 import type { UnitOfWork } from '../../application/ports/unit-of-work.ts';
 import { systemClock, type Clock } from '../../application/ports/unit-of-work.ts';
 import type { ResolvePendingTransactionUseCase } from '../../application/use-cases/resolve-pending-transaction.ts';
@@ -42,16 +43,27 @@ export class PendingReferenceWorker {
 
   async runOnce(): Promise<number> {
     const now = this.clock();
-    const claimed = await this.uow.run(({ transactions }) =>
-      transactions.claimDueReferenceRetries(
-        now,
-        new Date(now.getTime() + (this.options.leaseMs ?? 30_000)),
-        this.options.batchSize ?? 20,
+    // O poll (quase sempre vazio) não gera span; cada retentativa gera.
+    const claimed = await untraced(() =>
+      this.uow.run(({ transactions }) =>
+        transactions.claimDueReferenceRetries(
+          now,
+          new Date(now.getTime() + (this.options.leaseMs ?? 30_000)),
+          this.options.batchSize ?? 20,
+        ),
       ),
     );
     for (const { id, attempts } of claimed) {
       try {
-        const result = await this.resolvePending.execute(id, { attemptsSoFar: attempts });
+        const result = await withSpan(
+          'reference.retry',
+          { parent: ROOT_CONTEXT, attributes: { 'transaction.id': id, 'retry.attempt': attempts + 1 } },
+          async (span) => {
+            const r = await this.resolvePending.execute(id, { attemptsSoFar: attempts });
+            span.setAttribute('transaction.status', r.status);
+            return r;
+          },
+        );
         metrics.referenceRetries.inc({ result: result.status });
         if (!result.idempotentReplay && result.status !== 'PENDING_REFERENCE') {
           metrics.transactions.inc({ status: result.status, channel: 'worker' });

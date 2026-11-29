@@ -1,3 +1,4 @@
+import { HouseAccount } from '../../../src/domain/ledger/journal-entry.ts';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import type { EntityManager } from '@mikro-orm/postgresql';
 import { newId } from '../../../src/domain/shared/id.ts';
@@ -39,7 +40,7 @@ async function walletWithBet(initial = '100.00') {
     bet.markProcessed(undefined, NOW);
     await r.transactions.insert(bet, NOW);
     await r.wallets.saveBalance(wallet, 1);
-    await r.ledger.insert(entry);
+    await r.ledger.insert(entry, HouseAccount.Wagering);
   });
   return { ...seeded, bet };
 }
@@ -313,5 +314,87 @@ describe('wallet_ledger_entries', () => {
     await expect(run(ledgerInsert, [newId(), walletId, tx.id, 2, 'DEBIT', 200, 'BRL', 100, -100])).rejects.toThrow(
       /wallet_ledger_entries_balance_after_check/,
     );
+  });
+});
+
+describe('journal_postings: partidas dobradas no schema', () => {
+  const posting = `insert into journal_postings
+      (id, journal_entry_id, ledger_entry_id, transaction_id, account, currency, amount, created_at)
+    values (gen_random_uuid(), ?, ?, ?, ?, 'BRL', ?, now())`;
+  const ledgerRow = `insert into wallet_ledger_entries
+      (id, wallet_id, transaction_id, wallet_version, direction, amount, currency, balance_before, balance_after, created_at)
+    values (?, ?, ?, 2, 'CREDIT', 10, 'BRL', 100, 110, now())`;
+
+  /** WIN pendente (sem lançamento ainda) para pendurar um lançamento à mão. */
+  async function freshEntry() {
+    const { walletId, wallet } = await seedWallet(em, '100.00');
+    const tx = providerTx(wallet, Kind.Win);
+    await repos(db.orm.em.fork()).transactions.insert(tx, NOW);
+    return { walletId, txId: tx.id, entryId: newId() };
+  }
+
+  test('lançamento da wallet sem as duas pernas é recusado no COMMIT', async () => {
+    const { walletId, txId, entryId } = await freshEntry();
+    await expect(inTransaction([[ledgerRow, [entryId, walletId, txId]]])).rejects.toThrow(/exactly 2 balanced journal legs/);
+  });
+
+  test('pernas que não somam zero são recusadas', async () => {
+    const { walletId, txId, entryId } = await freshEntry();
+    await expect(
+      inTransaction([
+        [ledgerRow, [entryId, walletId, txId]],
+        [posting, [entryId, entryId, txId, `wallet:${walletId}`, 10]],
+        [posting, [entryId, entryId, txId, 'house:wagering', -9]],
+      ]),
+    ).rejects.toThrow(/exactly 2 balanced journal legs/);
+  });
+
+  test('perna da carteira diferente do lançamento é recusada (mesmo somando zero)', async () => {
+    const { walletId, txId, entryId } = await freshEntry();
+    await expect(
+      inTransaction([
+        [ledgerRow, [entryId, walletId, txId]],
+        [posting, [entryId, entryId, txId, `wallet:${walletId}`, -10]],
+        [posting, [entryId, entryId, txId, 'house:wagering', 10]],
+      ]),
+    ).rejects.toThrow(/wallet leg does not match/);
+  });
+
+  test('uma terceira perna pendurada depois é recusada', async () => {
+    const { bet, walletId } = await walletWithBet('100.00');
+    const [entry] = await run(`select id from wallet_ledger_entries where transaction_id = ?`, [bet.id]);
+    const entryId = (entry as { id: string }).id;
+    await expect(
+      inTransaction([[posting, [entryId, entryId, bet.id, 'house:funding', 1]]]),
+    ).rejects.toThrow(/exactly 2 balanced journal legs/);
+    // e uma segunda perna na mesma conta, nem chega ao COMMIT
+    await expect(run(posting, [entryId, entryId, bet.id, `wallet:${walletId}`, 1])).rejects.toThrow(
+      /journal_one_leg_per_account_uq/,
+    );
+  });
+
+  test('conta fora do formato e valor zero são recusados', async () => {
+    const { bet } = await walletWithBet('100.00');
+    await expect(run(posting, [bet.id, bet.id, bet.id, 'house:caixa2', 1])).rejects.toThrow(/journal_postings_account_check/);
+    await expect(run(posting, [bet.id, bet.id, bet.id, 'house:funding', 0])).rejects.toThrow(/journal_postings_amount_check/);
+  });
+
+  test('postagens são append-only', async () => {
+    await walletWithBet('100.00');
+    await expect(run(`update journal_postings set amount = amount * 2`)).rejects.toThrow(/append-only/);
+    await expect(run(`delete from journal_postings`)).rejects.toThrow(/append-only/);
+    await expect(run(`truncate journal_postings`)).rejects.toThrow(/append-only/);
+  });
+
+  test('balancete: a soma de todas as postagens é zero e a conta das carteiras é o total dos saldos', async () => {
+    await walletWithBet('100.00');
+    const [row] = await run(
+      `select (select sum(amount) from journal_postings where currency = 'BRL')::text as total,
+              (select sum(amount) from journal_postings where currency = 'BRL' and account like 'wallet:%')::text as wallets,
+              (select sum(balance) from wallets where currency = 'BRL')::text as stored`,
+    );
+    const r = row as { total: string; wallets: string; stored: string };
+    expect(Number(r.total)).toBe(0);
+    expect(r.wallets).toBe(r.stored);
   });
 });

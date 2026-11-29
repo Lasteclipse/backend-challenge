@@ -19,6 +19,7 @@ import {
   SendMessageCommand,
 } from '@aws-sdk/client-sqs';
 import { createSqsClient } from '../src/infrastructure/messaging/sqs.client.ts';
+import { authHeader } from './support/auth.ts';
 
 const BASE_URL = process.env.BASE_URL ?? 'http://nginx';
 const OWNER_DB_URL = process.env.CHAOS_DB_URL ?? 'postgres://wager:wager@postgres:5432/wager';
@@ -28,7 +29,9 @@ const SQS_RATE = Number(process.env.CHAOS_SQS_RATE ?? 30);
 const WALLETS = Number(process.env.CHAOS_WALLETS ?? 60);
 const RETRY_BUDGET_MS = 180_000;
 const RUN = `chaos-${Date.now()}`;
-const PROVIDER = `${RUN}-provider`;
+/** Provedor do realm do Keycloak; os ids externos levam o RUN para isolar esta rodada das anteriores. */
+const PROVIDER = 'provider-b';
+const OPERATOR = 'backoffice';
 
 const log = (msg: string, extra: Record<string, unknown> = {}) =>
   console.log(JSON.stringify({ t: new Date().toISOString().slice(11, 23), msg, ...extra }));
@@ -47,22 +50,22 @@ const counters = {
   sqsDuplicatesSent: 0,
 };
 
-async function post(path: string, body: unknown, headers: Record<string, string> = {}) {
+async function post(path: string, body: unknown, headers: Record<string, string> = {}, as = PROVIDER) {
   const res = await fetch(`${BASE_URL}${path}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...headers },
+    headers: { 'content-type': 'application/json', ...(await authHeader(as)), ...headers },
     body: JSON.stringify(body),
   });
   return { status: res.status, body: (await res.json().catch(() => undefined)) as Record<string, unknown> | undefined };
 }
 
 /** Reenvia com a mesma key até ter resposta definitiva (como um provedor correto). */
-async function postUntilDefinitive(path: string, body: unknown, headers: Record<string, string> = {}) {
+async function postUntilDefinitive(path: string, body: unknown, headers: Record<string, string> = {}, as = PROVIDER) {
   const deadline = Date.now() + RETRY_BUDGET_MS;
   for (let attempt = 0; ; attempt++) {
     if (attempt > 0) counters.httpRetries++;
     try {
-      const r = await post(path, body, headers);
+      const r = await post(path, body, headers, as);
       if (r.status === 503) counters.http503++;
       else if (r.status === 502) counters.http502++;
       else if (r.status === 500) counters.http500++;
@@ -104,7 +107,7 @@ async function main() {
     const r = await postUntilDefinitive('/wallets', {
       playerId: `${RUN}-player-${i}`,
       initialBalance: { amount: '1000.00', currency: 'BRL' },
-    });
+    }, {}, OPERATOR);
     if (r.status !== 201) throw new Error(`carteira: ${r.status}`);
     wallets.push(r.body as unknown as Wallet);
   }
@@ -133,7 +136,7 @@ async function main() {
         }
       }
       const wallet = pick();
-      const ext = `http-${seq++}`;
+      const ext = `${RUN}-http-${seq++}`;
       counters.httpSent++;
       const r = await postUntilDefinitive('/wagering/transactions', betBody(wallet, ext), {
         'Idempotency-Key': `${PROVIDER}:${ext}`,
@@ -166,7 +169,7 @@ async function main() {
           counters.sqsDuplicatesSent++;
         } else {
           const wallet = pick();
-          const ext = `sqs-${i++}`;
+          const ext = `${RUN}-sqs-${i++}`;
           const messageId = `${RUN}-msg-${ext}`;
           body = JSON.stringify({
             messageId,
@@ -228,7 +231,7 @@ async function main() {
     for (const m of r.Messages) {
       try {
         const parsed = JSON.parse(m.Body!) as { data?: { providerId?: string; externalTransactionId?: string } };
-        if (parsed.data?.providerId === PROVIDER) {
+        if (parsed.data?.providerId === PROVIDER && parsed.data.externalTransactionId?.startsWith(`${RUN}-`)) {
           dlqExternal.set(parsed.data.externalTransactionId!, m.MessageAttributes?.failureCode?.StringValue ?? '?');
           await sqs.send(new DeleteMessageCommand({ QueueUrl: dlqUrl, ReceiptHandle: m.ReceiptHandle! }));
         }
@@ -240,7 +243,8 @@ async function main() {
 
   // ------------------------------------------------ verificação
   const rows: Array<{ external_transaction_id: string; id: string; status: string; failure_code: string | null }> =
-    await db`select external_transaction_id, id, status, failure_code from wager_transactions where provider_id = ${PROVIDER}`;
+    await db`select external_transaction_id, id, status, failure_code from wager_transactions
+             where provider_id = ${PROVIDER} and external_transaction_id like ${RUN + '-%'}`;
   const byExt = new Map(rows.map((r) => [r.external_transaction_id, r]));
   const statusCount: Record<string, number> = {};
   for (const r of rows) statusCount[r.status] = (statusCount[r.status] ?? 0) + 1;
@@ -290,7 +294,8 @@ async function main() {
   // 5. Eventos: toda transação decidida tem o evento publicado (nenhum perdido).
   const [{ missing_events }] = await db`
     select count(*)::int as missing_events from wager_transactions t
-     where t.provider_id = ${PROVIDER} and t.status in ('PROCESSED', 'REJECTED')
+     where t.provider_id = ${PROVIDER} and t.external_transaction_id like ${RUN + '-%'}
+       and t.status in ('PROCESSED', 'REJECTED')
        and not exists (select 1 from outbox_messages o
                         where o.payload->'data'->>'transactionId' = t.id::text
                           and o.event_type in ('WagerTransactionProcessed', 'WagerTransactionRejected')

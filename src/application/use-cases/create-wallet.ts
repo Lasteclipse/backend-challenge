@@ -7,6 +7,7 @@ import { UniqueViolationError, WalletAlreadyExistsError } from '../errors.ts';
 import { systemClock, type Clock, type UnitOfWork } from '../ports/unit-of-work.ts';
 import { recordStatusEvents } from './wager-settlement.ts';
 import type { RequestContext } from './process-wager-transaction.ts';
+import { HouseAccount } from '../../domain/ledger/journal-entry.ts';
 
 export interface CreateWalletCommand {
   playerId: string;
@@ -62,7 +63,7 @@ export class CreateWalletUseCase {
         if (opening && openingEntry) {
           opening.markProcessed(undefined, at);
           await transactions.insert(opening, at, wallet.balance);
-          await ledger.insert(openingEntry);
+          await ledger.insert(openingEntry, HouseAccount.Funding);
           // Abertura também é mudança de saldo: eventos na mesma transação.
           await recordStatusEvents(repos, opening, wallet, openingEntry, wallet.balance, {
             correlationId: context.correlationId ?? opening.id,

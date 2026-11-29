@@ -165,3 +165,16 @@ describe('Money: serialização', () => {
     expect(brl('975.00').toString()).toBe('975.00 BRL');
   });
 });
+
+describe('Money.fromAggregate (totais do balancete)', () => {
+  test('aceita sinal e mais dígitos que uma conta comporta, sem perder exatidão', () => {
+    const big = Money.fromAggregate('-1999999999999999999.98', 'BRL');
+    expect(big.isNegative()).toBe(true);
+    expect(big.negate().toJSON().amount).toBe('1999999999999999999.98');
+    expect(Money.fromAggregate('0.00', 'BRL').isZero()).toBe(true);
+  });
+
+  test.each(['1.0', '1e3', '', '01.00', '--1.00', '1.000'])('recusa "%s"', (bad) => {
+    expect(() => Money.fromAggregate(bad, 'BRL')).toThrow(InvalidMoneyError);
+  });
+});

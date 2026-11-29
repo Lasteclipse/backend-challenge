@@ -1,3 +1,4 @@
+import { HouseAccount } from '../../../src/domain/ledger/journal-entry.ts';
 import type { EntityManager } from '@mikro-orm/postgresql';
 import { Money } from '../../../src/domain/shared/money.ts';
 import { newId } from '../../../src/domain/shared/id.ts';
@@ -41,7 +42,7 @@ export async function seedWallet(em: EntityManager, initial = '100.00', currency
     if (opening && openingEntry) {
       opening.markProcessed(undefined, NOW);
       await r.transactions.insert(opening, NOW);
-      await r.ledger.insert(openingEntry);
+      await r.ledger.insert(openingEntry, HouseAccount.Funding);
     }
     return { wallet, opening, walletId, playerId };
   });

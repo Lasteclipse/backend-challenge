@@ -1,3 +1,4 @@
+import { counterAccountFor } from '../../domain/ledger/journal-entry.ts';
 import type { Money, MoneyProps } from '../../domain/shared/money.ts';
 import type { Wallet } from '../../domain/wallet/wallet.ts';
 import type { FailureCode } from '../../domain/wagering/failure-code.ts';
@@ -112,7 +113,7 @@ export async function settleAgainstLockedWallet(
   const entry = outcome.status === WagerTransactionStatus.Processed ? outcome.entry : undefined;
   if (entry) {
     await repos.wallets.saveBalance(wallet, versionBefore);
-    await repos.ledger.insert(entry);
+    await repos.ledger.insert(entry, counterAccountFor(tx.kind));
   }
   if (statusChanged) {
     await recordStatusEvents(repos, tx, wallet, entry, outcome.balance, ctx, at);

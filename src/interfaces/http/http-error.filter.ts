@@ -10,6 +10,9 @@ import {
   WagerTransactionNotFoundError,
   WalletAlreadyExistsError,
   WalletNotFoundError,
+  AuthenticationRequiredError,
+  ForbiddenError,
+  IdentityProviderUnavailableError,
 } from '../../application/errors.ts';
 
 export interface ErrorBody {
@@ -59,6 +62,13 @@ function toHttp(
     });
   }
   if (exception instanceof WalletAlreadyExistsError) return out(HttpStatus.CONFLICT, exception.code, exception.message);
+  if (exception instanceof AuthenticationRequiredError) {
+    return out(HttpStatus.UNAUTHORIZED, exception.code, exception.message, {}, { 'WWW-Authenticate': 'Bearer realm="wagering"' });
+  }
+  if (exception instanceof ForbiddenError) return out(HttpStatus.FORBIDDEN, exception.code, exception.message);
+  if (exception instanceof IdentityProviderUnavailableError) {
+    return out(HttpStatus.SERVICE_UNAVAILABLE, exception.code, exception.message, {}, { 'Retry-After': '1' });
+  }
   if (exception instanceof WalletNotFoundError || exception instanceof WagerTransactionNotFoundError) {
     return out(HttpStatus.NOT_FOUND, exception.code, exception.message);
   }

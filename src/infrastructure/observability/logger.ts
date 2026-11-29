@@ -1,3 +1,4 @@
+import { activeTraceId } from './tracing.ts';
 /**
  * Log estruturado em JSON, uma linha por evento. Campos de correlação
  * (correlationId, messageId, transactionId, walletId, providerId) entram como
@@ -39,7 +40,12 @@ export const logSink = {
 };
 
 function write(level: string, msg: string, fields: LogFields = {}): void {
-  logSink.write(level, JSON.stringify({ level, time: new Date().toISOString(), instance, msg, ...sanitize(fields) }));
+  // traceId liga a linha de log ao trace no Jaeger (só quando há span ativo).
+  const traceId = activeTraceId();
+  logSink.write(
+    level,
+    JSON.stringify({ level, time: new Date().toISOString(), instance, msg, ...(traceId ? { traceId } : {}), ...sanitize(fields) }),
+  );
 }
 
 export const jsonLogger: Logger = {

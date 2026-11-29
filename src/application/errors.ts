@@ -83,3 +83,33 @@ export class UniqueViolationError extends ApplicationError {
     if (cause !== undefined) this.cause = cause;
   }
 }
+
+/** Sem credencial válida (token ausente, expirado, assinatura ou emissor errados). HTTP 401. */
+export class AuthenticationRequiredError extends ApplicationError {
+  readonly code = 'UNAUTHENTICATED';
+  constructor(reason = 'a valid bearer token is required') {
+    super(reason);
+  }
+}
+
+/** Autenticado, mas sem permissão (papel errado, ou agindo em nome de outro provedor). HTTP 403. */
+export class ForbiddenError extends ApplicationError {
+  constructor(
+    readonly code: 'FORBIDDEN' | 'PROVIDER_MISMATCH',
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * O Identity Provider não respondeu (chaves públicas inacessíveis). Não é
+ * culpa do cliente: falha transitória, reenviar é seguro. HTTP 503.
+ */
+export class IdentityProviderUnavailableError extends ApplicationError {
+  readonly code = 'IDENTITY_PROVIDER_UNAVAILABLE';
+  constructor(cause?: unknown) {
+    super('Identity provider unavailable, retry later');
+    if (cause !== undefined) this.cause = cause;
+  }
+}

@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 
-const TABLES = ['inbox_messages', 'outbox_messages', 'wager_transactions', 'wallet_ledger_entries', 'wallets'];
+const TABLES = ['inbox_messages', 'journal_postings', 'outbox_messages', 'wager_transactions', 'wallet_ledger_entries', 'wallets'];
+const BEFORE_JOURNAL = TABLES.filter((t) => t !== 'journal_postings');
 
 let db: TestDatabase;
 beforeAll(async () => {
@@ -39,9 +40,13 @@ describe('Migrations', () => {
       'Migration20261129130000_AppRole',
       'Migration20261129140000_ImmutableRecords',
       'Migration20261129150000_AppColumnPrivileges',
+      'Migration20261129160000_DoubleEntryJournal',
+      'Migration20261129170000_OutboxTraceContext',
     ]);
     expect(await existingTables()).toEqual(TABLES);
     expect(await existingFunctions()).toEqual([
+      'journal_reject_mutation',
+      'journal_require_balanced_pair',
       'ledger_reject_mutation',
       'wager_tx_guard_mutation',
       'wallets_guard_identity',
@@ -82,6 +87,27 @@ describe('Migrations', () => {
     expect(await appCan('DELETE', 'wallets')).toBe(false);
   });
 
+  test('down do contexto de trace remove só a coluna da outbox', async () => {
+    const columns = async () =>
+      (
+        await db.orm.em
+          .fork()
+          .execute<Array<{ column_name: string }>>(
+            `select column_name from information_schema.columns where table_name = 'outbox_messages' and column_name = 'trace_parent'`,
+          )
+      ).length;
+    expect(await columns()).toBe(1);
+    await db.orm.migrator.down();
+    expect(await columns()).toBe(0);
+    expect(await existingTables()).toEqual(TABLES);
+  });
+
+  test('down das partidas dobradas remove só o livro e os triggers dele', async () => {
+    await db.orm.migrator.down();
+    expect(await existingTables()).toEqual(BEFORE_JOURNAL);
+    expect(await existingFunctions()).not.toContain('journal_require_balanced_pair');
+  });
+
   test('down dos privilégios por coluna volta o UPDATE na tabela inteira', async () => {
     await db.orm.migrator.down();
     expect(await appCan('UPDATE', 'wallets')).toBe(true);
@@ -97,7 +123,7 @@ describe('Migrations', () => {
   test('down de uma migration desfaz só a última (os GRANTs do papel)', async () => {
     await db.orm.migrator.down();
     expect(await appCan('SELECT', 'wallets')).toBe(false);
-    expect(await existingTables()).toEqual(TABLES);
+    expect(await existingTables()).toEqual(BEFORE_JOURNAL);
   });
 
   test('down da key por provedor volta a unicidade global', async () => {

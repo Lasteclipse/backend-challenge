@@ -8,6 +8,9 @@ import { systemClock, type Clock } from '../../application/ports/unit-of-work.ts
 import { silentLogger, type Logger } from '../observability/logger.ts';
 import { PollingLoop } from './polling-loop.ts';
 import { metrics } from '../observability/metrics.ts';
+import { traceParentOf } from '../persistence/pg-messaging-repositories.ts';
+import { linkFromTraceparent, ROOT_CONTEXT, SpanKind, untraced, withSpan } from '../observability/tracing.ts';
+import type { Link } from '@opentelemetry/api';
 
 export interface OutboxPublisherOptions {
   eventsQueueUrl: string;
@@ -55,7 +58,8 @@ export class OutboxPublisher {
 
   /** Publica um lote; devolve quantas mensagens foram tratadas (publicadas ou reagendadas). */
   async publishBatch(): Promise<number> {
-    return this.uow.run(async ({ outbox }) => {
+    // O poll (quase sempre vazio) não gera span; cada envio ao SQS gera (ver abaixo).
+    return untraced(() => this.uow.run(async ({ outbox }) => {
       const now = this.clock();
       const due = await outbox.claimDue(now, this.options.batchSize ?? 100);
       const publishedNow: OutboxMessage[] = [];
@@ -80,17 +84,36 @@ export class OutboxPublisher {
         const chunk = due.slice(i, i + SQS_BATCH_LIMIT);
         let failedIds = new Map<string, string>();
         try {
-          const out = await this.sqs.send(
-            new SendMessageBatchCommand({
-              QueueUrl: this.options.eventsQueueUrl,
-              Entries: chunk.map((m) => ({
-                Id: m.id,
-                MessageBody: JSON.stringify(m.payload),
-                MessageGroupId: m.aggregateId,
-                MessageDeduplicationId: m.id,
-                MessageAttributes: { eventType: { DataType: 'String', StringValue: m.eventType } },
-              })),
-            }),
+          // Span PRODUCER por envio, ligado (link) às requisições que geraram cada evento.
+          const links = chunk.map((m) => linkFromTraceparent(traceParentOf(m))).filter((l): l is Link => l !== undefined);
+          const out = await withSpan(
+            'outbox.publish',
+            {
+              kind: SpanKind.PRODUCER,
+              parent: ROOT_CONTEXT,
+              links,
+              attributes: { 'messaging.system': 'aws_sqs', 'messaging.batch.message_count': chunk.length },
+            },
+            () =>
+              this.sqs.send(
+                new SendMessageBatchCommand({
+                  QueueUrl: this.options.eventsQueueUrl,
+                  Entries: chunk.map((m) => {
+                    const traceparent = traceParentOf(m);
+                    return {
+                      Id: m.id,
+                      MessageBody: JSON.stringify(m.payload),
+                      MessageGroupId: m.aggregateId,
+                      MessageDeduplicationId: m.id,
+                      MessageAttributes: {
+                        eventType: { DataType: 'String', StringValue: m.eventType },
+                        // Quem consome os eventos continua o trace da operação que os gerou.
+                        ...(traceparent ? { traceparent: { DataType: 'String', StringValue: traceparent } } : {}),
+                      },
+                    };
+                  }),
+                }),
+              ),
           );
           // Falha parcial: o SQS devolve quais entradas não entraram.
           failedIds = new Map((out.Failed ?? []).map((f) => [f.Id!, `${f.Code}: ${f.Message ?? ''}`]));
@@ -120,6 +143,6 @@ export class OutboxPublisher {
         this.options.observer?.onFailed?.(failed);
       }
       return due.length;
-    });
+    }));
   }
 }

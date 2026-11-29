@@ -1,3 +1,4 @@
+import { extractContext, ROOT_CONTEXT, SpanKind, trace, withSpan } from '../observability/tracing.ts';
 import {
   ChangeMessageVisibilityCommand,
   DeleteMessageCommand,
@@ -95,6 +96,8 @@ export class SqsWagerConsumer {
             MaxNumberOfMessages: this.options.maxMessages ?? 10,
             WaitTimeSeconds: this.options.waitTimeSeconds ?? 20,
             MessageSystemAttributeNames: ['ApproximateReceiveCount', 'MessageGroupId'],
+            // Contexto de trace do produtor, se ele mandou (W3C traceparent).
+            MessageAttributeNames: ['traceparent'],
           }),
           { abortSignal: this.abort.signal },
         );
@@ -122,7 +125,26 @@ export class SqsWagerConsumer {
     }
   }
 
-  private async handle(message: Message): Promise<void> {
+  /** Um span CONSUMER por mensagem, continuando o trace do produtor quando ele manda `traceparent`. */
+  private handle(message: Message): Promise<void> {
+    const traceparent = message.MessageAttributes?.traceparent?.StringValue;
+    return withSpan(
+      'sqs.consume wager-transactions',
+      {
+        kind: SpanKind.CONSUMER,
+        parent: traceparent ? extractContext({ traceparent }) : ROOT_CONTEXT,
+        attributes: {
+          'messaging.system': 'aws_sqs',
+          'messaging.operation.type': 'process',
+          'messaging.message.id': message.MessageId ?? '',
+          'messaging.sqs.receive_count': Number(message.Attributes?.ApproximateReceiveCount ?? '1'),
+        },
+      },
+      () => this.handleWithin(message),
+    );
+  }
+
+  private async handleWithin(message: Message): Promise<void> {
     const started = performance.now();
     const sqsMessageId = message.MessageId;
     const receiveCount = Number(message.Attributes?.ApproximateReceiveCount ?? '1');
@@ -138,6 +160,11 @@ export class SqsWagerConsumer {
         providerId: outcome.meta.providerId,
       };
       recordOutcomeMetrics(outcome, performance.now() - started);
+      trace.getActiveSpan()?.setAttributes({
+        'messaging.outcome': fields.outcome,
+        ...(fields.walletId ? { 'wallet.id': fields.walletId } : {}),
+        ...(fields.providerId ? { 'provider.id': fields.providerId } : {}),
+      });
 
       if (outcome.action === 'dead-letter') {
         await this.sendToDeadLetter(message, outcome.code, outcome.reason);

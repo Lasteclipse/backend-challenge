@@ -128,6 +128,7 @@ export interface OutboxRecord {
   nextAttemptAt: Date | null;
   publishedAt: Date | null;
   lastError: string | null;
+  traceParent: string | null;
 }
 
 export const OutboxSchema = new EntitySchema<OutboxRecord>({
@@ -143,6 +144,7 @@ export const OutboxSchema = new EntitySchema<OutboxRecord>({
     nextAttemptAt: { ...timestamptz, nullable: true },
     publishedAt: { ...timestamptz, nullable: true },
     lastError: { type: 'text', nullable: true },
+    traceParent: { type: 'text', nullable: true },
   },
 });
 

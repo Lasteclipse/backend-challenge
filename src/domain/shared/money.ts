@@ -57,6 +57,23 @@ export class Money {
     return new Money(BigInt(integerPart) * MINOR_PER_UNIT + BigInt(fractionPart), currency);
   }
 
+  /**
+   * Total agregado (soma de muitas contas, como no balancete), com sinal e sem
+   * o limite de dígitos de uma conta individual: a casa pode somar mais que o
+   * maior saldo que uma carteira comporta. Continua exato e com 2 casas fixas.
+   * NÃO serve para entrada de contrato: lá vale `from`.
+   */
+  static fromAggregate(amount: string, currency: string): Money {
+    const code = Money.parseCurrency(currency);
+    if (typeof amount !== 'string' || !/^-?(0|[1-9]\d*)\.\d{2}$/.test(amount)) {
+      throw new InvalidMoneyError(`aggregate amount "${String(amount)}" must be a signed decimal with 2 places`);
+    }
+    const negative = amount.startsWith('-');
+    const [integerPart, fractionPart] = (negative ? amount.slice(1) : amount).split('.') as [string, string];
+    const minor = BigInt(integerPart) * MINOR_PER_UNIT + BigInt(fractionPart);
+    return new Money(negative ? -minor : minor, code);
+  }
+
   static zero(currency: string): Money {
     return new Money(0n, Money.parseCurrency(currency));
   }

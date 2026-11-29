@@ -17,6 +17,7 @@
  */
 import { lookup } from 'node:dns/promises';
 import { cpus, totalmem } from 'node:os';
+import { authHeader } from './support/auth.ts';
 
 const BASE_URL = process.env.BASE_URL ?? 'http://nginx';
 const APP_HOST = process.env.APP_HOST ?? 'app';
@@ -30,10 +31,14 @@ type Sample = { ms: number; status: number; kind: string };
 
 // ------------------------------------------------------------------ HTTP
 
-async function post(path: string, body: unknown, headers: Record<string, string> = {}) {
+/** Operação (abre carteiras, reconcilia) e o provedor que envia as apostas. */
+const OPERATOR = 'backoffice';
+const PROVIDER = 'provider-a';
+
+async function post(path: string, body: unknown, headers: Record<string, string> = {}, as = PROVIDER) {
   const res = await fetch(`${BASE_URL}${path}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...headers },
+    headers: { 'content-type': 'application/json', ...(await authHeader(as)), ...headers },
     body: JSON.stringify(body),
   });
   const text = await res.text();
@@ -42,7 +47,7 @@ async function post(path: string, body: unknown, headers: Record<string, string>
 
 async function createWallet(i: number, amount: string) {
   const playerId = `load-${RUN}-${i}`;
-  const res = await post('/wallets', { playerId, initialBalance: { amount, currency: 'BRL' } });
+  const res = await post('/wallets', { playerId, initialBalance: { amount, currency: 'BRL' } }, {}, OPERATOR);
   if (res.status !== 201) throw new Error(`criação de carteira falhou: ${res.status}`);
   return { id: res.body.id as string, playerId };
 }
@@ -51,9 +56,9 @@ let seq = 0;
 function wagerBody(w: { id: string; playerId: string }, kind: string, amount: string) {
   const ext = `${RUN}-${++seq}`;
   return {
-    key: `load:${ext}`,
+    key: `${PROVIDER}:${ext}`,
     body: {
-      providerId: 'load',
+      providerId: PROVIDER,
       externalTransactionId: ext,
       playerId: w.playerId,
       walletId: w.id,
@@ -256,7 +261,7 @@ async function main() {
   console.error('conferindo a correção: reconciliação de todas as carteiras…');
   let inconsistent = 0;
   for (const w of [...wallets, hot]) {
-    const r = await post(`/wallets/${w.id}/reconciliation`, {});
+    const r = await post(`/wallets/${w.id}/reconciliation`, {}, {}, OPERATOR);
     if (r.status !== 200 || r.body.consistent !== true) inconsistent += 1;
   }
 

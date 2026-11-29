@@ -2,6 +2,13 @@ import { LockMode, type EntityManager } from '@mikro-orm/postgresql';
 import { Money } from '../../domain/shared/money.ts';
 import type { Wallet } from '../../domain/wallet/wallet.ts';
 import type { WalletLedgerEntry } from '../../domain/wallet/wallet-ledger-entry.ts';
+import {
+  JournalEntry,
+  walletAccount,
+  type HouseAccount,
+  type TrialBalance,
+} from '../../domain/ledger/journal-entry.ts';
+import { newId } from '../../domain/shared/id.ts';
 import { WagerTransactionStatus, type WagerTransaction } from '../../domain/wagering/wager-transaction.ts';
 import type {
   LedgerPage,
@@ -21,6 +28,7 @@ import {
 } from './mappers.ts';
 import { LedgerEntrySchema, WagerTransactionSchema, WalletSchema } from './schemas.ts';
 import { metrics } from '../observability/metrics.ts';
+import { withSpan } from '../observability/tracing.ts';
 
 /**
  * Estratégia de escrita: comandos explícitos (`insert`, `nativeUpdate`) em vez
@@ -51,11 +59,12 @@ export class PgWalletRepository implements WalletRepository {
 
   async findById(id: string, options: { forUpdate?: boolean } = {}): Promise<Wallet | undefined> {
     const started = performance.now();
-    const record = await this.em.findOne(
-      WalletSchema,
-      { id },
-      options.forUpdate ? { lockMode: LockMode.PESSIMISTIC_WRITE, refresh: true } : {},
-    );
+    const find = () =>
+      this.em.findOne(WalletSchema, { id }, options.forUpdate ? { lockMode: LockMode.PESSIMISTIC_WRITE, refresh: true } : {});
+    // Span próprio para a espera pelo lock: no trace, uma wallet "quente" aparece como uma barra comprida aqui.
+    const record = options.forUpdate
+      ? await withSpan('wallet.lock', { attributes: { 'wallet.id': id, 'db.operation.name': 'SELECT FOR UPDATE' } }, find)
+      : await find();
     // Tempo esperando o lock: uma wallet "quente" aparece aqui antes de virar timeout.
     if (options.forUpdate) metrics.lockWait.observe((performance.now() - started) / 1000);
     return record ? toWallet(record) : undefined;
@@ -197,8 +206,57 @@ export class PgWagerTransactionRepository implements WagerTransactionRepository 
 export class PgLedgerRepository implements LedgerRepository {
   constructor(private readonly em: EntityManager) {}
 
-  async insert(entry: WalletLedgerEntry): Promise<void> {
+  async insert(entry: WalletLedgerEntry, counterAccount: HouseAccount): Promise<void> {
     await this.em.insert(LedgerEntrySchema, fromLedgerEntry(entry));
+    const journal = JournalEntry.forWalletMovement(entry, counterAccount);
+    await this.em.execute(
+      `insert into journal_postings (id, journal_entry_id, ledger_entry_id, transaction_id, account, currency, amount, created_at)
+       values (?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?)`,
+      journal.postings.flatMap((leg) => [
+        newId(),
+        journal.id,
+        journal.ledgerEntryId,
+        journal.transactionId,
+        leg.account,
+        leg.amount.currency,
+        leg.amount.toJSON().amount,
+        journal.createdAt,
+      ]),
+    );
+  }
+
+  async journalWalletBalance(walletId: string, currency: string): Promise<Money> {
+    const [row] = await this.em.execute<Array<{ total: string }>>(
+      `select round(coalesce(sum(amount), 0), 2)::text as total from journal_postings where account = ? and currency = ?`,
+      [walletAccount(walletId), currency],
+    );
+    return Money.fromAggregate(row?.total ?? '0.00', currency);
+  }
+
+  async trialBalance(currency: string): Promise<TrialBalance & { storedWalletsTotal: Money }> {
+    // Um comando só: postagens agrupadas por conta (carteiras somadas numa linha)
+    // e o total materializado em wallets, no mesmo snapshot.
+    const rows = await this.em.execute<Array<{ account: string; total: string }>>(
+      `select case when account like 'wallet:%' then 'wallets' else account end as account,
+              round(sum(amount), 2)::text as total
+         from journal_postings where currency = ? group by 1
+       union all
+       select '__stored_wallets', round(coalesce(sum(balance), 0), 2)::text from wallets where currency = ?`,
+      [currency, currency],
+    );
+    const accounts: Record<string, Money> = {};
+    let total = Money.zero(currency);
+    let storedWalletsTotal = Money.zero(currency);
+    for (const r of rows) {
+      const value = Money.fromAggregate(r.total, currency);
+      if (r.account === '__stored_wallets') {
+        storedWalletsTotal = value;
+        continue;
+      }
+      accounts[r.account] = value;
+      total = total.add(value);
+    }
+    return { currency, accounts, total, storedWalletsTotal };
   }
 
   async listByWallet(
@@ -228,11 +286,14 @@ export class PgLedgerRepository implements LedgerRepository {
         where wallet_id = ?`,
       [walletId],
     );
-    const total = row?.total ?? '0.00';
     // Soma negativa só aconteceria com o banco corrompido; mesmo assim, o valor é reportado, não escondido.
-    const balance = total.startsWith('-')
-      ? Money.from({ amount: total.slice(1), currency }).negate()
-      : Money.from({ amount: total, currency });
-    return { balance, entries: Number(row?.entries ?? 0) };
+    return { balance: moneyFromSigned(row?.total ?? '0.00', currency), entries: Number(row?.entries ?? 0) };
   }
+}
+
+/** Soma vinda do PostgreSQL (numeric(20,2) como texto, com sinal) → Money. */
+function moneyFromSigned(total: string, currency: string): Money {
+  return total.startsWith('-')
+    ? Money.from({ amount: total.slice(1), currency }).negate()
+    : Money.from({ amount: total, currency });
 }

@@ -1,6 +1,7 @@
 import type { Money } from '../../domain/shared/money.ts';
 import type { Wallet } from '../../domain/wallet/wallet.ts';
 import type { WalletLedgerEntry } from '../../domain/wallet/wallet-ledger-entry.ts';
+import type { HouseAccount, TrialBalance } from '../../domain/ledger/journal-entry.ts';
 import type { WagerTransaction } from '../../domain/wagering/wager-transaction.ts';
 import type { OutboxMessage } from '../../domain/messaging/outbox-message.ts';
 import type { InboxMessage } from '../../domain/messaging/inbox-message.ts';
@@ -76,7 +77,19 @@ export interface LedgerPage {
 }
 
 export interface LedgerRepository {
-  insert(entry: WalletLedgerEntry): Promise<void>;
+  /**
+   * Grava o lançamento da wallet E as duas pernas de partidas dobradas dele
+   * (carteira × `counterAccount`). O banco recusa, no COMMIT, lançamento sem as duas pernas.
+   */
+  insert(entry: WalletLedgerEntry, counterAccount: HouseAccount): Promise<void>;
+  /** Saldo da conta `wallet:<id>` no livro de partidas dobradas. */
+  journalWalletBalance(walletId: string, currency: string): Promise<Money>;
+  /**
+   * Balancete: saldo de cada conta numa moeda (a soma de tudo tem de ser zero)
+   * e a soma dos saldos materializados das carteiras, lidos NUM SÓ comando SQL
+   * (mesmo snapshot: um commit no meio não gera divergência falsa).
+   */
+  trialBalance(currency: string): Promise<TrialBalance & { storedWalletsTotal: Money }>;
   /**
    * Lançamentos na ordem em que aconteceram (walletVersion crescente), a partir
    * de `afterVersion`, exclusivo. walletVersion é única por wallet e nunca muda,

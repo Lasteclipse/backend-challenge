@@ -9,6 +9,7 @@ import type { Request, Response } from 'express';
 import type { Observable } from 'rxjs';
 import { newId } from '../../domain/shared/id.ts';
 import { metrics } from '../../infrastructure/observability/metrics.ts';
+import { trace } from '../../infrastructure/observability/tracing.ts';
 
 export interface CorrelatedRequest extends Request {
   correlationId?: string;
@@ -33,6 +34,7 @@ export class ObservabilityInterceptor implements NestInterceptor {
     const incoming = (req.headers['x-correlation-id'] ?? req.headers['x-request-id']) as string | undefined;
     req.correlationId = incoming && CORRELATION_PATTERN.test(incoming) ? incoming : newId();
     res.setHeader('X-Correlation-Id', req.correlationId);
+    trace.getActiveSpan()?.setAttribute('correlation.id', req.correlationId);
 
     const started = performance.now();
     const route = (req.route as { path?: string } | undefined)?.path ?? 'unmatched';

@@ -1,3 +1,5 @@
+import { testTracing } from '../support/tracing.ts';
+import { withSpan } from '../../../src/infrastructure/observability/tracing.ts';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { SendMessageBatchCommand, type SQSClient } from '@aws-sdk/client-sqs';
 import type { UnitOfWork } from '../../../src/application/ports/unit-of-work.ts';
@@ -259,5 +261,60 @@ describe('Transactional outbox', () => {
     const stats = await app.uow.run(({ outbox }) => outbox.pendingStats(new Date()));
     expect(stats.pending).toBe(1);
     expect(stats.oldestAgeMs).toBeGreaterThanOrEqual(150);
+  });
+});
+
+describe('Tracing na outbox', () => {
+  test('o evento sai para o SQS com o traceparent de quem o gerou, e o span de publicação aponta para ele', async () => {
+    testTracing();
+    const q = await createTestQueues('outbox-trace');
+    try {
+      const publisher = new OutboxPublisher(app.uow, q.sqs, { eventsQueueUrl: q.eventsUrl });
+      await drain(publisher);
+      await receiveAll(q.sqs, q.eventsUrl, 1);
+
+      // A operação roda dentro de um span (como uma requisição HTTP).
+      const wallet = await newWallet(app, '100.00');
+      let originTraceId = '';
+      let originSpanId = '';
+      await withSpan('test.origin', {}, async (span) => {
+        originTraceId = span.spanContext().traceId;
+        originSpanId = span.spanContext().spanId;
+        await app.processWager.execute(command(wallet, 'BET', { amount: '5.00' }), { correlationId: 'corr-trace' });
+      });
+
+      await drain(publisher);
+      const events = await receiveAll(q.sqs, q.eventsUrl, 1);
+      const mine = events.filter((m) => JSON.parse(m.Body!).correlationId === 'corr-trace');
+      expect(mine.length).toBe(2);
+      for (const m of mine) {
+        // Mesmo trace; o span pai é o da operação de origem (a transação SQL dentro dela).
+        expect(m.MessageAttributes?.traceparent?.StringValue).toContain(originTraceId);
+      }
+      const publish = testTracing()
+        .getFinishedSpans()
+        .filter((s) => s.name === 'outbox.publish')
+        .find((s) => s.links.some((l) => l.context.traceId === originTraceId));
+      expect(publish).toBeDefined();
+      // O span de publicação é uma raiz própria (outro momento, talvez outra réplica), ligada por link.
+      expect(publish!.spanContext().traceId).not.toBe(originTraceId);
+      expect(originSpanId).toMatch(/^[0-9a-f]{16}$/);
+    } finally {
+      await q.destroy();
+    }
+  });
+
+  test('o poll vazio do publisher não gera spans (sem ruído no Jaeger)', async () => {
+    const exporter = testTracing();
+    const q = await createTestQueues('outbox-quiet');
+    try {
+      const publisher = new OutboxPublisher(app.uow, q.sqs, { eventsQueueUrl: q.eventsUrl });
+      await drain(publisher);
+      const before = exporter.getFinishedSpans().length;
+      for (let i = 0; i < 5; i++) await publisher.publishBatch();
+      expect(exporter.getFinishedSpans().length).toBe(before);
+    } finally {
+      await q.destroy();
+    }
   });
 });

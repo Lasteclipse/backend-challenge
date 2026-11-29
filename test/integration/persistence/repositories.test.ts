@@ -1,3 +1,4 @@
+import { HouseAccount } from '../../../src/domain/ledger/journal-entry.ts';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { Money } from '../../../src/domain/shared/money.ts';
 import { LedgerDirection } from '../../../src/domain/wallet/wallet-ledger-entry.ts';
@@ -35,7 +36,7 @@ async function move(walletId: string, kind: Kind.Bet | Kind.Win, amount: string)
     tx.markProcessed(undefined, NOW);
     await r.transactions.insert(tx, NOW);
     await r.wallets.saveBalance(wallet, before);
-    await r.ledger.insert(entry);
+    await r.ledger.insert(entry, HouseAccount.Wagering);
     return { tx, entry };
   });
 }
@@ -178,7 +179,7 @@ describe('Lock por wallet (SELECT … FOR UPDATE)', () => {
       tx.markProcessed(undefined, NOW);
       await r.transactions.insert(tx, NOW);
       await r.wallets.saveBalance(wallet, 1);
-      await r.ledger.insert(entry);
+      await r.ledger.insert(entry, HouseAccount.Wagering);
       timeline.push('A commit');
     });
 

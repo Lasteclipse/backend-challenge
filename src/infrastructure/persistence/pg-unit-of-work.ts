@@ -14,6 +14,7 @@ import {
   PgWalletRepository,
 } from './pg-repositories.ts';
 import { PgInboxRepository, PgOutboxRepository } from './pg-messaging-repositories.ts';
+import { SpanKind, withSpan } from '../observability/tracing.ts';
 import { metrics } from '../observability/metrics.ts';
 
 export interface PgUnitOfWorkOptions {
@@ -47,6 +48,13 @@ export class PgUnitOfWork implements UnitOfWork {
   }
 
   async run<T>(work: (repos: TransactionalRepositories) => Promise<T>): Promise<T> {
+    // O span inclui a espera por uma conexão do pool: o gargalo medido no teste de carga aparece aqui.
+    return withSpan('db.transaction', { kind: SpanKind.CLIENT, attributes: { 'db.system.name': 'postgresql' } }, () =>
+      this.runTransaction(work),
+    );
+  }
+
+  private async runTransaction<T>(work: (repos: TransactionalRepositories) => Promise<T>): Promise<T> {
     try {
       return await this.orm.em.fork().transactional(async (em) => {
         // SET LOCAL vale só para esta transação.

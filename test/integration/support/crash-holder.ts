@@ -1,3 +1,4 @@
+import { HouseAccount } from '../../../src/domain/ledger/journal-entry.ts';
 /**
  * Processo que trava a wallet, debita e grava tudo, mas NÃO faz COMMIT:
  * avisa "LOCKED" no stdout e fica parado, para o teste matá-lo com SIGKILL.
@@ -43,7 +44,7 @@ await orm.em.fork().transactional(async (em) => {
   bet.markProcessed(undefined, new Date());
   await new PgWagerTransactionRepository(em).insert(bet, new Date(), wallet.balance);
   await wallets.saveBalance(wallet, versionBefore);
-  await new PgLedgerRepository(em).insert(entry);
+  await new PgLedgerRepository(em).insert(entry, HouseAccount.Wagering);
 
   console.log('LOCKED');
   await new Promise(() => {}); // nunca termina: o teste mata o processo aqui

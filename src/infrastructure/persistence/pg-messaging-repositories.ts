@@ -3,11 +3,22 @@ import { OutboxMessage } from '../../domain/messaging/outbox-message.ts';
 import type { InboxMessage } from '../../domain/messaging/inbox-message.ts';
 import type { InboxRepository, OutboxRepository } from '../../application/ports/repositories.ts';
 import { OutboxSchema, type OutboxRecord } from './schemas.ts';
+import { currentTraceparent } from '../observability/tracing.ts';
+
+/**
+ * traceparent de cada mensagem lida por claimDue. Fica na infraestrutura (o
+ * domínio não sabe de tracing) e não custa consulta extra: o publisher pega
+ * daqui para propagar o contexto no SQS.
+ */
+const traceParents = new WeakMap<OutboxMessage, string>();
+export function traceParentOf(message: OutboxMessage): string | undefined {
+  return traceParents.get(message);
+}
 
 const MAX_ERROR_LENGTH = 500;
 
 function toOutboxMessage(r: OutboxRecord): OutboxMessage {
-  return OutboxMessage.rehydrate({
+  const message = OutboxMessage.rehydrate({
     id: r.id,
     aggregateId: r.aggregateId,
     eventType: r.eventType,
@@ -17,6 +28,8 @@ function toOutboxMessage(r: OutboxRecord): OutboxMessage {
     nextAttemptAt: r.nextAttemptAt ?? undefined,
     publishedAt: r.publishedAt ?? undefined,
   });
+  if (r.traceParent) traceParents.set(message, r.traceParent);
+  return message;
 }
 
 export class PgOutboxRepository implements OutboxRepository {
@@ -33,6 +46,8 @@ export class PgOutboxRepository implements OutboxRepository {
       nextAttemptAt: message.nextAttemptAt ?? null,
       publishedAt: null,
       lastError: null,
+      // Quem gerou o evento (requisição HTTP, mensagem da fila): liga a publicação à origem no trace.
+      traceParent: currentTraceparent() ?? null,
     });
   }
 

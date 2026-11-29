@@ -12,8 +12,10 @@ import { ProcessWagerTransactionUseCase } from '../../application/use-cases/proc
 import { ResolvePendingTransactionUseCase } from '../../application/use-cases/resolve-pending-transaction.ts';
 import { config } from '../../config.ts';
 import { jsonLogger } from '../observability/logger.ts';
-import { UNIT_OF_WORK } from '../../interfaces/http/tokens.ts';
 import { SQS_CLIENT } from './sqs.client.ts';
+import { MikroORM } from '@mikro-orm/postgresql';
+import { workerOrmConfigFromEnv } from '../persistence/mikro-orm.config.ts';
+import { PgUnitOfWork } from '../persistence/pg-unit-of-work.ts';
 import { SqsWagerConsumer } from './sqs-wager-consumer.ts';
 import { OutboxPublisher } from './outbox-publisher.ts';
 import { PendingReferenceWorker } from './pending-reference-worker.ts';
@@ -26,17 +28,20 @@ import { PendingReferenceWorker } from './pending-reference-worker.ts';
  * No SIGTERM (enableShutdownHooks), `beforeApplicationShutdown` roda ANTES de
  * fechar o banco: o consumer termina a mensagem em andamento e devolve as não
  * iniciadas; publisher e worker terminam o lote corrente.
+ *
+ * Os workers usam um POOL DE CONEXÕES PRÓPRIO (WORKER_DB_POOL_SIZE, padrão 4),
+ * separado do da API: sob saturação de HTTP, a publicação dos eventos e o
+ * consumo da fila não ficam esperando conexão atrás das requisições.
  */
 @Injectable()
 export class MessagingRuntime implements OnApplicationBootstrap, BeforeApplicationShutdown {
   private consumer: SqsWagerConsumer | undefined;
   private publisher: OutboxPublisher | undefined;
   private pendingWorker: PendingReferenceWorker | undefined;
+  private workerOrm: MikroORM | undefined;
 
   constructor(
-    @Inject(UNIT_OF_WORK) private readonly uow: UnitOfWork,
     @Inject(SQS_CLIENT) private readonly sqs: SQSClient,
-    @Inject(ProcessWagerTransactionUseCase) private readonly processWager: ProcessWagerTransactionUseCase,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -52,9 +57,13 @@ export class MessagingRuntime implements OnApplicationBootstrap, BeforeApplicati
       url(config.queues.wagerEvents),
     ]);
 
+    this.workerOrm = await MikroORM.init(workerOrmConfigFromEnv());
+    const uow: UnitOfWork = new PgUnitOfWork(this.workerOrm);
+
     this.consumer = new SqsWagerConsumer(
       this.sqs,
-      new ConsumeWagerMessageUseCase(this.uow, this.processWager),
+      // O mesmo caso de uso da API, ligado ao pool dos workers.
+      new ConsumeWagerMessageUseCase(uow, new ProcessWagerTransactionUseCase(uow)),
       {
         queueUrl,
         deadLetterQueueUrl,
@@ -63,8 +72,8 @@ export class MessagingRuntime implements OnApplicationBootstrap, BeforeApplicati
         logger: jsonLogger,
       },
     );
-    this.publisher = new OutboxPublisher(this.uow, this.sqs, { eventsQueueUrl, logger: jsonLogger });
-    this.pendingWorker = new PendingReferenceWorker(this.uow, new ResolvePendingTransactionUseCase(this.uow), {
+    this.publisher = new OutboxPublisher(uow, this.sqs, { eventsQueueUrl, logger: jsonLogger });
+    this.pendingWorker = new PendingReferenceWorker(uow, new ResolvePendingTransactionUseCase(uow), {
       logger: jsonLogger,
     });
 
@@ -87,6 +96,8 @@ export class MessagingRuntime implements OnApplicationBootstrap, BeforeApplicati
   async beforeApplicationShutdown(signal?: string): Promise<void> {
     jsonLogger.info('draining background workers', { signal: signal ?? null });
     await Promise.allSettled([this.consumer?.stop(), this.publisher?.stop(), this.pendingWorker?.stop()]);
+    // Só depois de todos pararem: nenhuma mensagem em andamento perde a conexão.
+    await this.workerOrm?.close();
     jsonLogger.info('background workers stopped');
   }
 }

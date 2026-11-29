@@ -64,6 +64,9 @@ export async function expectConsistent(orm: MikroORM, walletId: string) {
   const { entries } = await r.ledger.listByWallet(walletId, { limit: 100_000 });
   const opened = entries[0]?.walletVersion === 1;
   expect(wallet.version).toBe(opened ? entries.length : entries.length + 1);
+  // Partidas dobradas: a conta da carteira repete o saldo, e o balancete da moeda soma zero.
+  expect((await r.ledger.journalWalletBalance(walletId, wallet.currency)).toJSON()).toEqual(wallet.balance.toJSON());
+  expect((await r.ledger.trialBalance(wallet.currency)).total.isZero()).toBe(true);
   return { wallet, entries };
 }
 

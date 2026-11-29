@@ -29,6 +29,7 @@ export const metrics = {
   outboxPublished: registry.counter('outbox_published_total', 'Eventos publicados pela outbox'),
   outboxFailures: registry.counter('outbox_publish_failures_total', 'Falhas de publicação (reagendadas com backoff)'),
   referenceRetries: registry.counter('reference_retries_total', 'Novas tentativas de transações em PENDING_REFERENCE, por resultado'),
+  authFailures: registry.counter('auth_failures_total', 'Requisições recusadas pela autenticação/autorização, por motivo'),
   reconciliationDivergences: registry.counter('reconciliation_divergences_total', 'Reconciliações que encontraram saldo divergente do ledger'),
   httpRequests: registry.counter('http_requests_total', 'Requisições HTTP por rota e status'),
   httpDuration: registry.histogram('http_request_duration_seconds', 'Duração das requisições HTTP'),

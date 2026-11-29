@@ -10,6 +10,8 @@ export interface ReconciliationReport {
   difference: MoneyProps;
   consistent: boolean;
   checkedEntries: number;
+  /** Partidas dobradas: saldo da conta `wallet:<id>` no livro, que tem de ser igual ao saldo guardado. */
+  doubleEntry: { walletAccountBalance: MoneyProps; consistent: boolean };
 }
 
 /** Quem é avisado quando uma divergência aparece (log estruturado + métrica). */
@@ -37,14 +39,17 @@ export class ReconcileWalletUseCase {
       const wallet = await wallets.findById(id, { forUpdate: true });
       if (!wallet) throw new WalletNotFoundError(id);
       const rebuilt = await ledger.reconstructBalance(id, wallet.currency);
+      const journal = await ledger.journalWalletBalance(id, wallet.currency);
       const difference = wallet.balance.subtract(rebuilt.balance);
+      const journalConsistent = journal.equals(wallet.balance);
       return {
         walletId: id,
         storedBalance: wallet.balance.toJSON(),
         calculatedBalance: rebuilt.balance.toJSON(),
         difference: difference.toJSON(),
-        consistent: difference.isZero(),
+        consistent: difference.isZero() && journalConsistent,
         checkedEntries: rebuilt.entries,
+        doubleEntry: { walletAccountBalance: journal.toJSON(), consistent: journalConsistent },
       };
     });
     if (!report.consistent) this.observer.onDivergence(report);
