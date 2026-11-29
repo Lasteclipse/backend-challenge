@@ -55,7 +55,13 @@ export class MessagingRuntime implements OnApplicationBootstrap, BeforeApplicati
     this.consumer = new SqsWagerConsumer(
       this.sqs,
       new ConsumeWagerMessageUseCase(this.uow, this.processWager),
-      { queueUrl, deadLetterQueueUrl, pollers: config.workers.consumerPollers, logger: jsonLogger },
+      {
+        queueUrl,
+        deadLetterQueueUrl,
+        pollers: config.workers.consumerPollers,
+        maxReceiveCount: Number(process.env.SQS_MAX_RECEIVE_COUNT ?? 5),
+        logger: jsonLogger,
+      },
     );
     this.publisher = new OutboxPublisher(this.uow, this.sqs, { eventsQueueUrl, logger: jsonLogger });
     this.pendingWorker = new PendingReferenceWorker(this.uow, new ResolvePendingTransactionUseCase(this.uow), {

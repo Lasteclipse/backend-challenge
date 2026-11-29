@@ -89,8 +89,8 @@ export class PgWagerTransactionRepository implements WagerTransactionRepository 
     return record ? toWagerTransaction(record) : undefined;
   }
 
-  async findByIdempotencyKey(idempotencyKey: string): Promise<WagerTransaction | undefined> {
-    const record = await this.em.findOne(WagerTransactionSchema, { idempotencyKey }, { refresh: true });
+  async findByIdempotencyKey(providerId: string, idempotencyKey: string): Promise<WagerTransaction | undefined> {
+    const record = await this.em.findOne(WagerTransactionSchema, { providerId, idempotencyKey }, { refresh: true });
     return record ? toWagerTransaction(record) : undefined;
   }
 

@@ -111,7 +111,7 @@ describe('wager_transactions', () => {
     await repos(db.orm.em.fork()).transactions.insert(first, NOW);
     const sameKey = providerTx(wallet, Kind.Loss, { externalId: 'dup-1' });
     await expect(repos(db.orm.em.fork()).transactions.insert(sameKey, NOW)).rejects.toThrow(
-      /wager_tx_provider_external_uq|wager_tx_idempotency_key_uq/,
+      /wager_tx_provider_external_uq|wager_tx_provider_idempotency_key_uq/,
     );
   });
 
@@ -127,7 +127,7 @@ describe('wager_transactions', () => {
            kind, amount, currency, 'PENDING', now(), now() from wager_transactions where id = ?`,
         [newId(), a.id],
       ),
-    ).rejects.toThrow(/wager_tx_idempotency_key_uq/);
+    ).rejects.toThrow(/wager_tx_provider_idempotency_key_uq/);
   });
 
   test('REJECTED sem failure_code é recusado', async () => {

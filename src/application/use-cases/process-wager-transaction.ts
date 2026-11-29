@@ -4,6 +4,7 @@ import { requireNonEmpty, requireUuid } from '../../domain/shared/guards.ts';
 import { newId } from '../../domain/shared/id.ts';
 import { computeWagerPayloadHash } from '../../domain/wagering/payload-hash.ts';
 import { decideIdempotency } from '../../domain/wagering/idempotency.ts';
+import { FailureCode } from '../../domain/wagering/failure-code.ts';
 import {
   EXTERNAL_KINDS,
   WagerTransaction,
@@ -46,7 +47,7 @@ export interface ParsedWagerCommand {
   payloadHash: string;
 }
 
-const IDEMPOTENCY_CONSTRAINTS = new Set(['wager_tx_idempotency_key_uq', 'wager_tx_provider_external_uq']);
+const IDEMPOTENCY_CONSTRAINTS = new Set(['wager_tx_provider_idempotency_key_uq', 'wager_tx_provider_external_uq']);
 
 export function isIdempotencyRace(err: unknown): err is UniqueViolationError {
   return err instanceof UniqueViolationError && !!err.constraint && IDEMPOTENCY_CONSTRAINTS.has(err.constraint);
@@ -130,20 +131,7 @@ export class ProcessWagerTransactionUseCase {
     if (prior) return prior;
 
     const at = this.clock();
-    const tx = WagerTransaction.create({
-      providerId: input.command.providerId,
-      externalTransactionId: input.command.externalTransactionId,
-      idempotencyKey: input.command.idempotencyKey,
-      payloadHash: input.payloadHash,
-      walletId: input.command.walletId,
-      playerId: input.command.playerId,
-      roundId: input.command.roundId,
-      gameId: input.command.gameId,
-      kind: input.kind,
-      money: input.money,
-      referenceExternalTransactionId: input.command.referenceExternalTransactionId,
-      at,
-    });
+    const tx = buildTransaction(input, at);
     const ctx: SettlementContext = {
       correlationId: context.correlationId ?? newId(at.getTime()),
       causationId: context.causationId,
@@ -153,10 +141,56 @@ export class ProcessWagerTransactionUseCase {
     return toWagerResult(tx, balance, false);
   }
 
+  /**
+   * Registra a operação como FAILED (erro permanente de infraestrutura):
+   * terminal e auditável. Usado quando uma mensagem esgota as entregas por
+   * falha de infraestrutura — em vez de ela sumir só para a DLQ, fica o
+   * registro no banco, e um reenvio do provedor recebe a decisão final.
+   *
+   * Não mexe em saldo, ledger nem eventos. Se a operação já foi decidida
+   * (corrida com outra entrega), devolve o resultado existente.
+   */
+  async recordFailureWithin(
+    repos: TransactionalRepositories,
+    input: ParsedWagerCommand,
+  ): Promise<WagerResult | undefined> {
+    try {
+      const prior = await findPrior(repos, input);
+      if (prior) return prior;
+    } catch (err) {
+      if (err instanceof IdempotencyConflictError) return undefined;
+      throw err;
+    }
+    const wallet = await repos.wallets.findById(input.command.walletId);
+    if (!wallet) return undefined;
+    const at = this.clock();
+    const tx = buildTransaction(input, at);
+    tx.fail(FailureCode.PermanentInfrastructureError);
+    await repos.transactions.insert(tx, at, wallet.balance);
+    return toWagerResult(tx, wallet.balance, false);
+  }
+
   /** Releitura depois de uma corrida de idempotência (a transação original já foi confirmada). */
   async findPriorWithin(repos: TransactionalRepositories, input: ParsedWagerCommand): Promise<WagerResult | undefined> {
     return findPrior(repos, input);
   }
+}
+
+function buildTransaction(input: ParsedWagerCommand, at: Date): WagerTransaction {
+  return WagerTransaction.create({
+    providerId: input.command.providerId,
+    externalTransactionId: input.command.externalTransactionId,
+    idempotencyKey: input.command.idempotencyKey,
+    payloadHash: input.payloadHash,
+    walletId: input.command.walletId,
+    playerId: input.command.playerId,
+    roundId: input.command.roundId,
+    gameId: input.command.gameId,
+    kind: input.kind,
+    money: input.money,
+    referenceExternalTransactionId: input.command.referenceExternalTransactionId,
+    at,
+  });
 }
 
 /**
@@ -165,7 +199,7 @@ export class ProcessWagerTransactionUseCase {
  */
 async function findPrior(repos: TransactionalRepositories, input: ParsedWagerCommand): Promise<WagerResult | undefined> {
   const { command, payloadHash } = input;
-  const byKey = await repos.transactions.findByIdempotencyKey(command.idempotencyKey);
+  const byKey = await repos.transactions.findByIdempotencyKey(command.providerId, command.idempotencyKey);
   const existing =
     byKey ?? (await repos.transactions.findByProviderExternalId(command.providerId, command.externalTransactionId));
   if (!existing) return undefined;

@@ -68,7 +68,7 @@ describe('Ida e volta registro ⇄ domínio', () => {
     const tx = providerTx(wallet, Kind.Loss, { externalId: 'lookup-1' });
     await repos(fork()).transactions.insert(tx, NOW);
     const r = repos(fork());
-    expect((await r.transactions.findByIdempotencyKey('provider-a:lookup-1'))?.id).toBe(tx.id);
+    expect((await r.transactions.findByIdempotencyKey('provider-a', 'provider-a:lookup-1'))?.id).toBe(tx.id);
     expect((await r.transactions.findByProviderExternalId('provider-a', 'lookup-1'))?.id).toBe(tx.id);
     expect(await r.transactions.findByProviderExternalId('provider-b', 'lookup-1')).toBeUndefined();
   });

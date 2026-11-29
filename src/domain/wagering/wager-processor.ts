@@ -18,7 +18,11 @@ export interface ApplyWagerInput {
    * (providerId, referenceExternalTransactionId). `undefined` = não encontrada.
    */
   reference?: WagerTransaction | undefined;
-  /** A referência já foi revertida por um REFUND ou ROLLBACK anterior? */
+  /**
+   * A referência já foi revertida por um REFUND ou ROLLBACK anterior?
+   * Para estornos: impede reverter duas vezes. Para WIN/LOSS: impede liquidar
+   * uma aposta cancelada.
+   */
   referenceAlreadyReversed?: boolean;
   at: Date;
 }
@@ -122,6 +126,9 @@ function validateReference(
   if (tx.requiresReference()) {
     if (!reference.money.equals(tx.money)) return FailureCode.AmountMismatch;
     if (alreadyReversed) return FailureCode.AlreadyReversed;
+  } else if (alreadyReversed) {
+    // WIN/LOSS de uma aposta já estornada: a rodada foi cancelada, não há o que liquidar.
+    return FailureCode.ReferenceReversed;
   }
   return undefined;
 }

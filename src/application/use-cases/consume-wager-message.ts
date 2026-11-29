@@ -116,6 +116,30 @@ export class ConsumeWagerMessageUseCase {
     return { action: 'ack', reason: 'processed', result };
   }
 
+  /**
+   * Última entrega e a infraestrutura continua falhando: registra a operação
+   * como FAILED (terminal, auditável) e a mensagem na inbox, na mesma
+   * transação. Devolve `undefined` se não deu para registrar (ex.: banco ainda
+   * fora); aí a mensagem segue para a DLQ pela redrive policy da fila.
+   */
+  async recordPermanentFailure(rawBody: string): Promise<WagerResult | undefined> {
+    const message = this.parseMessage(rawBody);
+    return this.uow.run(async (repos) => {
+      const result = await this.processWager.recordFailureWithin(repos, message.parsed);
+      if (!result) return undefined;
+      const now = this.clock();
+      const inbox = InboxMessage.receive({
+        messageId: message.messageId,
+        consumerName: this.consumerName,
+        payloadHash: sha256Hex(rawBody),
+        receivedAt: now,
+      });
+      inbox.markProcessed(now);
+      await repos.inbox.register(inbox);
+      return result;
+    });
+  }
+
   /** Envelope { messageId, type, occurredAt, data } → comando validado. */
   private parseMessage(rawBody: string): ParsedMessage {
     let json: unknown;

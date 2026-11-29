@@ -88,6 +88,24 @@ Publisher em lote, 4 vezes mais usuários virtuais.
 | Outbox: tempo para esvaziar | 1,2 s | 0 s |
 | Carteiras consistentes | 201/201 | |
 
+### Rodada 4: depois da segunda revisão (A/B)
+
+Depois da segunda revisão (key por provedor, papel `wager_app`, `FAILED` auditável, `REFERENCE_REVERSED`), o cenário A padrão deu ~200 req/s, abaixo dos 267 da rodada 2. Antes de atribuir a queda ao código, três medições:
+
+| Medição | A. distribuído | B. hot wallet |
+|---|---|---|
+| Código novo, banco com 33 mil transações de rodadas anteriores | 209 req/s | 90 req/s |
+| Código novo, banco zerado | 196 req/s | 83 req/s |
+| **A/B em sequência, mesmo banco, mesmo papel: versão anterior (`21d0827`)** | **176 req/s** | 85 req/s |
+| **A/B em sequência: versão atual** | **185 req/s** | 89 req/s |
+
+Conclusões:
+
+- **O volume de dados não explica a queda** (banco zerado: 196 req/s).
+- **O código novo não regrediu:** no A/B, rodado em sequência e nas mesmas condições, a versão atual ficou igual ou um pouco acima da anterior (185 contra 176 req/s, dentro da variação).
+- **A diferença para a rodada 2 é do ambiente:** o mesmo notebook rodou ~25% mais devagar nesta sessão (outros processos, temperatura). Por isso as comparações entre versões são feitas em A/B, na mesma janela de tempo, e não contra números de outra sessão.
+- Correção intacta em todas: 0 erros, 0 conflitos, todas as carteiras consistentes.
+
 ## Análise
 
 **Correção sob carga.** Nas três rodadas, cerca de 25 mil operações, todas as 201 carteiras reconciliaram com o ledger, sem nenhum erro 5xx e sem nenhum conflito de concorrência. Os reenvios (2.200 no total) foram todos respondidos como replay, sem débito duplicado.

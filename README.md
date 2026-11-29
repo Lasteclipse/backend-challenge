@@ -166,11 +166,11 @@ O que os testes provam, em resumo (detalhes em [`ARCHITECTURE.md`](ARCHITECTURE.
 | Exigência | Onde |
 |---|---|
 | `Money`, invariantes da `Wallet`, regras de cada operação, conflito de moeda, key com payload divergente | `test/unit` (inclui teste de propriedade com sequências aleatórias) |
-| Migrations reversíveis e cada constraint do schema | `test/integration/persistence` |
+| Migrations reversíveis, cada constraint do schema e o privilégio mínimo do papel da aplicação | `test/integration/persistence` |
 | Mesma aposta 50× em paralelo → 1 débito; duas apostas de 80 com saldo 100; hot wallet; wallets em paralelo | `test/integration/application/concurrency.test.ts` |
 | 3 processos independentes na mesma carteira | `test/integration/application/multi-process.test.ts` |
 | Processo morto (`SIGKILL`) no meio da transação; reinício | `test/integration/application/failures.test.ts` |
-| Inbox, redelivery, worker morto entre commit e ack, retry, DLQ, atomicidade, shutdown | `test/integration/messaging/consumer.test.ts` |
+| Inbox, redelivery, worker morto entre commit e ack, retry, DLQ, `FAILED` auditável, atomicidade, shutdown | `test/integration/messaging/consumer.test.ts` |
 | Outbox: publishers concorrentes, crash antes de marcar publicado, backoff | `test/integration/messaging/outbox.test.ts` |
 | `REFUND`/`ROLLBACK` antes da referência | `use-cases.test.ts`, `concurrency.test.ts`, `pending-reference-worker.test.ts` |
 | API de ponta a ponta, logs sem dados financeiros, métricas | `test/integration/http/api.test.ts` |
@@ -211,7 +211,7 @@ Variáveis em [`.env.docker`](.env.docker) (só valores locais, nada secreto):
 
 | Variável | Padrão | Uso |
 |---|---|---|
-| `DATABASE_URL` | `postgres://wager:wager@postgres:5432/wager` | banco |
+| `DATABASE_URL` | `postgres://wager:wager@postgres:5432/wager` (dono: migrations e testes); as réplicas sobrescrevem com `wager_app` no `docker-compose.yml` | banco; a aplicação usa o papel `wager_app`, com privilégio mínimo (sem DELETE, sem TRUNCATE, ledger só INSERT) |
 | `AWS_ENDPOINT_URL` | `http://localstack:4566` | aponta o SDK da AWS para o LocalStack; sem ela, vai para a AWS real |
 | `SQS_WAGER_QUEUE_NAME`, `SQS_WAGER_DLQ_NAME`, `SQS_EVENTS_QUEUE_NAME` | `wager-transactions.fifo`, `…-dlq.fifo`, `wager-events.fifo` | filas |
 | `SQS_MAX_RECEIVE_COUNT` | `5` | entregas antes da DLQ |

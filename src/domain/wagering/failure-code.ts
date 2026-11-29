@@ -19,6 +19,8 @@ export enum FailureCode {
   AmountMismatch = 'AMOUNT_MISMATCH',
   /** A referência já foi revertida antes. */
   AlreadyReversed = 'ALREADY_REVERSED',
+  /** WIN/LOSS de uma BET já estornada (REFUND/ROLLBACK): a rodada foi cancelada. */
+  ReferenceReversed = 'REFERENCE_REVERSED',
   /** Moeda da operação diferente da moeda da wallet. */
   CurrencyMismatch = 'CURRENCY_MISMATCH',
   /** O playerId da operação não é o dono da wallet. */

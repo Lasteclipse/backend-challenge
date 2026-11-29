@@ -191,6 +191,45 @@ describe('Consumer SQS', () => {
     }
   });
 
+  test('última entrega com falha de infraestrutura: grava FAILED (auditável), manda para a DLQ e dá ack', async () => {
+    const q = await createTestQueues('failed', { maxReceiveCount: 2 });
+    // As duas tentativas de processar falham; o registro do FAILED (3ª execução) funciona.
+    let failuresLeft = 2;
+    const flaky: UnitOfWork = {
+      run: (work) => {
+        if (failuresLeft-- > 0) return Promise.reject(new TransientInfrastructureError('LOCK_TIMEOUT'));
+        return app.uow.run(work);
+      },
+    };
+    const { consumer } = consumerFor(q, flaky, { maxReceiveCount: 2 });
+    try {
+      const wallet = await newWallet(app, '100.00');
+      const { envelope, command: cmd } = betMessage(wallet, '30.00');
+      await send(q.sqs, q.queueUrl, envelope, wallet.id);
+      consumer.start();
+      await eventually(() => statusCounts(db.orm, wallet.id), (c) => c.FAILED === 1, 25_000);
+
+      const [row] = await db.orm.em
+        .fork()
+        .execute<Array<{ failure_code: string }>>(`select failure_code from wager_transactions where wallet_id = ? and status = 'FAILED'`, [
+          wallet.id,
+        ]);
+      expect(row!.failure_code).toBe('PERMANENT_INFRASTRUCTURE_ERROR');
+      const dlq = await eventually(() => receiveAll(q.sqs, q.dlqUrl), (m) => m.length === 1);
+      expect(dlq[0]!.MessageAttributes?.failureCode?.StringValue).toBe('PERMANENT_INFRASTRUCTURE_ERROR');
+      await eventually(() => approximateCount(q.sqs, q.queueUrl), (n) => n === 0);
+
+      // Saldo intocado, e o provedor que reenviar recebe a decisão final (não uma nova tentativa).
+      const { wallet: w } = await expectConsistent(db.orm, wallet.id);
+      expect(w.balance.toJSON().amount).toBe('100.00');
+      const replay = await app.processWager.execute(cmd);
+      expect(replay).toMatchObject({ status: 'FAILED', failureCode: 'PERMANENT_INFRASTRUCTURE_ERROR', idempotentReplay: true });
+    } finally {
+      await consumer.stop();
+      await q.destroy();
+    }
+  });
+
   test('rejeição por regra de negócio: ack, sem DLQ', async () => {
     const q = await createTestQueues('business');
     const { consumer } = consumerFor(q, app.uow);

@@ -20,6 +20,8 @@ export interface SqsConsumerOptions {
   /** Backoff da mensagem com erro transitório: base × 2^(entregas−1) segundos, com teto. */
   transientBackoffBaseSeconds?: number;
   transientBackoffMaxSeconds?: number;
+  /** Mesmo valor da redrive policy da fila: na última entrega, registra FAILED antes da DLQ. */
+  maxReceiveCount?: number;
   /** Tempo máximo esperando mensagens em andamento no shutdown. */
   shutdownGraceMs?: number;
   logger?: Logger;
@@ -138,18 +140,7 @@ export class SqsWagerConsumer {
       recordOutcomeMetrics(outcome, performance.now() - started);
 
       if (outcome.action === 'dead-letter') {
-        await this.sqs.send(
-          new SendMessageCommand({
-            QueueUrl: this.options.deadLetterQueueUrl,
-            MessageBody: message.Body ?? '',
-            MessageGroupId: message.Attributes?.MessageGroupId ?? 'dead-letter',
-            MessageDeduplicationId: sqsMessageId ?? `${Date.now()}`,
-            MessageAttributes: {
-              failureCode: { DataType: 'String', StringValue: outcome.code },
-              failureReason: { DataType: 'String', StringValue: outcome.reason.slice(0, 256) },
-            },
-          }),
-        );
+        await this.sendToDeadLetter(message, outcome.code, outcome.reason);
         this.log.warn('message sent to dead-letter queue', { ...fields, code: outcome.code, reason: outcome.reason.slice(0, 200) });
         this.options.observer?.onOutcome?.('dead-letter', performance.now() - started);
       } else {
@@ -169,6 +160,9 @@ export class SqsWagerConsumer {
       await this.options.beforeAck?.(message);
       await this.ack(message);
     } catch (err) {
+      // Última entrega permitida: tenta deixar registro auditável (FAILED) antes da DLQ.
+      if (receiveCount >= (this.options.maxReceiveCount ?? 5) && (await this.failPermanently(message, err))) return;
+
       // Transitório: não apaga. Estende a visibilidade com backoff; a fila reentrega depois.
       const base = this.options.transientBackoffBaseSeconds ?? 2;
       const max = this.options.transientBackoffMaxSeconds ?? 300;
@@ -179,6 +173,47 @@ export class SqsWagerConsumer {
       this.options.observer?.onOutcome?.('transient', performance.now() - started);
       await this.changeVisibility(message, delay);
     }
+  }
+
+  /**
+   * Grava a operação como FAILED, copia a mensagem para a DLQ com o motivo e
+   * dá ack. Se nem isso der (banco ainda fora), devolve false: a mensagem
+   * segue o caminho normal e a redrive policy a leva para a DLQ.
+   */
+  private async failPermanently(message: Message, cause: unknown): Promise<boolean> {
+    try {
+      const result = await this.consume.recordPermanentFailure(message.Body ?? '');
+      if (!result) return false;
+      await this.sendToDeadLetter(message, 'PERMANENT_INFRASTRUCTURE_ERROR', cause instanceof Error ? cause.message : String(cause));
+      await this.ack(message);
+      metrics.sqsMessages.inc({ outcome: 'failed' });
+      metrics.transactions.inc({ status: result.status, channel: 'sqs' });
+      this.log.error('message failed permanently after exhausting deliveries', {
+        sqsMessageId: message.MessageId,
+        transactionId: result.transactionId,
+        status: result.status,
+        ...errorFields(cause),
+      });
+      return true;
+    } catch (err) {
+      this.log.warn('could not record permanent failure', { sqsMessageId: message.MessageId, ...errorFields(err) });
+      return false;
+    }
+  }
+
+  private async sendToDeadLetter(message: Message, code: string, reason: string): Promise<void> {
+    await this.sqs.send(
+      new SendMessageCommand({
+        QueueUrl: this.options.deadLetterQueueUrl,
+        MessageBody: message.Body ?? '',
+        MessageGroupId: message.Attributes?.MessageGroupId ?? 'dead-letter',
+        MessageDeduplicationId: message.MessageId ?? `${Date.now()}`,
+        MessageAttributes: {
+          failureCode: { DataType: 'String', StringValue: code },
+          failureReason: { DataType: 'String', StringValue: reason.slice(0, 256) },
+        },
+      }),
+    );
   }
 
   private async ack(message: Message): Promise<void> {

@@ -35,6 +35,8 @@ describe('Migrations', () => {
       'Migration20261128000000_InitialSchema',
       'Migration20261128120000_ObservedBalance',
       'Migration20261129000000_ReferenceRetry',
+      'Migration20261129120000_ProviderScopedIdempotency',
+      'Migration20261129130000_AppRole',
     ]);
     expect(await existingTables()).toEqual(TABLES);
     expect(await existingFunctions()).toEqual(['ledger_reject_mutation', 'wallets_require_matching_ledger']);
@@ -44,17 +46,34 @@ describe('Migrations', () => {
     expect(await db.orm.migrator.up()).toHaveLength(0);
   });
 
-  test('down de uma migration desfaz só a última', async () => {
+  const appCan = async (privilege: string, table: string) => {
+    const [row] = await db.orm.em
+      .fork()
+      .execute<Array<{ ok: boolean }>>(`select has_table_privilege('wager_app', ?, ?) as ok`, [table, privilege]);
+    return row!.ok;
+  };
+
+  test('o papel da aplicação tem só os privilégios necessários', async () => {
+    expect(await appCan('INSERT', 'wallet_ledger_entries')).toBe(true);
+    expect(await appCan('UPDATE', 'wallet_ledger_entries')).toBe(false);
+    expect(await appCan('DELETE', 'wallet_ledger_entries')).toBe(false);
+    expect(await appCan('TRUNCATE', 'wallet_ledger_entries')).toBe(false);
+    expect(await appCan('UPDATE', 'wallets')).toBe(true);
+    expect(await appCan('DELETE', 'wallets')).toBe(false);
+  });
+
+  test('down de uma migration desfaz só a última (os GRANTs do papel)', async () => {
     await db.orm.migrator.down();
-    const cols = await db.orm.em.fork().execute<Array<{ column_name: string }>>(
-      `select column_name from information_schema.columns
-        where table_name = 'wager_transactions'
-          and column_name in ('observed_balance', 'reference_attempts', 'next_reference_attempt_at')
-        order by column_name`,
-    );
-    // Só a última (ReferenceRetry) foi desfeita: observed_balance continua.
-    expect(cols.map((c) => c.column_name)).toEqual(['observed_balance']);
+    expect(await appCan('SELECT', 'wallets')).toBe(false);
     expect(await existingTables()).toEqual(TABLES);
+  });
+
+  test('down da key por provedor volta a unicidade global', async () => {
+    await db.orm.migrator.down();
+    const constraints = await db.orm.em.fork().execute<Array<{ conname: string }>>(
+      `select conname from pg_constraint where conname like 'wager_tx_%idempotency%' order by conname`,
+    );
+    expect(constraints.map((c) => c.conname)).toEqual(['wager_tx_idempotency_key_uq']);
   });
 
   test('down até o início desfaz tudo: sem tabelas nem funções', async () => {

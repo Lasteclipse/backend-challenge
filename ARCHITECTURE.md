@@ -211,6 +211,7 @@ O enunciado pede que interpretações adicionais sejam documentadas:
 - **`WIN` e `LOSS` aceitam referência opcional** à `BET` da rodada. Se informada e ainda ausente, também entram em `PENDING_REFERENCE`. `BET` não aceita referência.
 - **Referência que existe mas ainda está `PENDING` ou `PENDING_REFERENCE`** faz a transação aguardar, em vez de rejeitar: a referência ainda pode ser processada.
 - **`OPENING`** é criado só pela factory `WagerTransaction.opening`, com provider `internal`; `create` recusa esse tipo, então ele não entra pela API nem pela fila.
+- **`WIN` ou `LOSS` de uma aposta já estornada** (REFUND ou ROLLBACK processado) é rejeitado com `REFERENCE_REVERSED`: a rodada foi cancelada, e creditar um prêmio sobre ela seria dinheiro indevido. O caminho inverso (estornar uma aposta que já teve WIN) continua permitido, porque é o fluxo normal de cancelamento de rodada: o provedor faz ROLLBACK do WIN e da BET.
 - **Wallet sem saldo inicial** não gera transação `OPENING` nem lançamento.
 
 ## 6. Concorrência
@@ -283,7 +284,11 @@ Fluxo em `ProcessWagerTransactionUseCase`, numa transação SQL:
 
 **Replay devolve o saldo daquele momento.** A coluna `observed_balance` (segunda migration) guarda o saldo da wallet quando a transação foi decidida, inclusive para rejeições e LOSS, que não geram lançamento. Uma aposta rejeitada por falta de saldo continua rejeitada no replay, mesmo que o jogador tenha recebido saldo depois.
 
-A garantia é a constraint `UNIQUE (idempotency_key)` no banco, não cache em memória.
+A garantia é a constraint `UNIQUE (provider_id, idempotency_key)` no banco, não cache em memória.
+
+**A key é única por provedor**, não globalmente (quarta migration). Com a unicidade global, um provedor que usasse a mesma key de outro recebia 409 com o id da transação do outro no corpo (vazamento entre provedores) e podia "ocupar" keys alheias. Cada provedor tem seu próprio espaço de keys; o payloadHash inclui o `providerId`, então nem um replay cruzado é possível.
+
+**Replay de uma transação que estava pendente** devolve o estado **atual** dela. Se o REFUND chegou antes da BET (202 `PENDING_REFERENCE`) e depois foi resolvido, reenviar o mesmo REFUND devolve `PROCESSED` com o saldo observado na resolução. É a mesma operação; a resposta mais útil para o provedor é a decisão final, e não repetir o 202 de quando ela ainda esperava.
 
 ![Idempotência com constraint UNIQUE](docs/diagrams/04-idempotencia.svg)
 
@@ -321,6 +326,7 @@ Detalhes da classificação:
 - **Permanente** (JSON inválido, tipo desconhecido, `OPENING` vindo de fora, payload inválido, wallet inexistente): a mensagem é copiada para a DLQ **na hora**, com os atributos `failureCode` e `failureReason`, e apagada da fila principal. Esperar 5 entregas para algo que nunca vai dar certo só atrasaria a investigação.
 - **Transitório:** sem ack. A visibilidade é estendida com backoff (`2 s × 2^(entregas−1)`, teto de 5 min). Depois de `maxReceiveCount` (5) entregas, a **redrive policy** da própria fila move para a DLQ.
 - **Erro desconhecido:** tratado como transitório; o limite de entregas garante que não fica em loop.
+- **Última entrega ainda falhando por infraestrutura → `FAILED`.** Na entrega de número `maxReceiveCount`, antes de desistir, o consumer grava a operação como `FAILED` (`PERMANENT_INFRASTRUCTURE_ERROR`), registra a mensagem na inbox, copia para a DLQ com o motivo e dá ack. É o status "erro permanente de infraestrutura (terminal, auditável)" do enunciado: a falha fica registrada no banco, e não só na DLQ, e um reenvio do provedor recebe a decisão final (422 `FAILED`), sem nova tentativa. Saldo, ledger e outbox não são tocados. Se nem esse registro for possível (banco ainda fora), a mensagem segue para a DLQ pela redrive policy.
 - **Conflito de idempotência:** ack. O resultado é final, e reenviar daria o mesmo conflito.
 
 Inbox: `INSERT … ON CONFLICT DO NOTHING` em `(consumer_name, message_id)`, como **primeiro** passo da transação. Se duas réplicas recebem a mesma mensagem ao mesmo tempo, o INSERT da segunda espera o COMMIT da primeira e então não insere nada: a segunda dá ack como duplicata.
@@ -453,6 +459,7 @@ Taxonomia de `failureCode` (implementada em `src/domain/wagering/failure-code.ts
 | `REFERENCE_KIND_NOT_ALLOWED` | ex.: REFUND de um WIN | corrigir o payload |
 | `AMOUNT_MISMATCH` | valor da reversão diferente do original | corrigir o payload |
 | `ALREADY_REVERSED` | a referência já foi revertida | desistir: já foi feito |
+| `REFERENCE_REVERSED` | WIN/LOSS de uma aposta já estornada (rodada cancelada) | desistir: não há o que liquidar |
 | `CURRENCY_MISMATCH` | moeda diferente da wallet | corrigir o payload |
 | `WALLET_MISMATCH` | `playerId` não é dono da wallet | corrigir o payload |
 | `BALANCE_LIMIT_EXCEEDED` | crédito levaria o saldo além de 999999999999999999.99 (limite de `numeric(20,2)`) | tratar manualmente |
@@ -466,7 +473,8 @@ Taxonomia de `failureCode` (implementada em `src/domain/wagering/failure-code.ts
 |---|---|
 | Saldo nunca negativo | `CHECK (balance >= 0)` em `wallets` e nos saldos do ledger |
 | Uma wallet por jogador e moeda | `UNIQUE (player_id, currency)` |
-| Operação não entra duas vezes | `UNIQUE (provider_id, external_transaction_id)` e `UNIQUE (idempotency_key)` |
+| Operação não entra duas vezes | `UNIQUE (provider_id, external_transaction_id)` e `UNIQUE (provider_id, idempotency_key)` |
+| A aplicação não consegue contornar as garantias | papel `wager_app` sem `DELETE`, sem `TRUNCATE`, só `SELECT`/`INSERT` no ledger, sem DDL e sem poder desligar triggers (ver abaixo) |
 | No máximo um lançamento por transação e wallet | `UNIQUE (transaction_id, wallet_id)` |
 | Aritmética do lançamento | `CHECK (balance_after = balance_before ± amount)` |
 | Lançamento na moeda da wallet | FK composta `(wallet_id, currency)` → `wallets (id, currency)` |
@@ -495,8 +503,12 @@ Migrations versionadas e reversíveis (`up` e `down`) pelo MikroORM, aplicadas p
 | `Migration20261128000000_InitialSchema` | tabelas, constraints, triggers do ledger e da wallet, inbox e outbox |
 | `Migration20261128120000_ObservedBalance` | `observed_balance`: saldo devolvido no replay (seção 7) |
 | `Migration20261129000000_ReferenceRetry` | `reference_attempts` e `next_reference_attempt_at` para o worker de pendências (seção 10) |
+| `Migration20261129120000_ProviderScopedIdempotency` | key única por provedor (seção 7) |
+| `Migration20261129130000_AppRole` | papel `wager_app` com privilégio mínimo |
 
 O schema evoluiu com migrations novas, nunca editando uma já commitada.
+
+**Privilégio mínimo.** As migrations rodam com o dono das tabelas; as réplicas conectam como `wager_app`. Sem isso, a própria aplicação (ou quem a comprometesse) poderia contornar o schema: o dono ou superusuário pode desligar triggers com `session_replication_role`, dar `TRUNCATE`, `ALTER` ou `DROP`. O papel `wager_app` tem só `SELECT`/`INSERT`/`UPDATE` nas tabelas operacionais, **só `SELECT`/`INSERT` no ledger** (append-only também por permissão, não só por trigger) e **nenhum `DELETE`**. `test/integration/persistence/privileges.test.ts` conecta com esse papel e confirma que o fluxo normal funciona e que UPDATE/DELETE/TRUNCATE no ledger, DELETE de wallet, desligar triggers e alterar constraints são recusados pelo PostgreSQL.
 
 **Testes de integração** (PostgreSQL real, banco descartável por arquivo de teste):
 
@@ -617,6 +629,20 @@ Depois dos casos de uso, o código foi revisado procurando falhas. Cada brecha e
 | Identificadores sem limite de tamanho | uma key de 10 MB seria aceita, indexada e repetida | máximo de 255 caracteres, validado antes de tocar o banco |
 | Processo travado com a transação aberta segurava o lock da wallet | wallet bloqueada até a conexão cair | `statement_timeout` e `idle_in_transaction_session_timeout` |
 | `walletId` que não é UUID chegava ao PostgreSQL | erro de sintaxe do banco virava 500 | `requireUuid` antes de qualquer consulta |
+
+### Segunda revisão: o enunciado relido contra o código
+
+Depois do projeto completo, o enunciado foi relido item por item. Cada achado ganhou correção e teste, e cada correção foi conferida com contraprova (correção desfeita → teste falha):
+
+| Achado | Efeito | Correção |
+|---|---|---|
+| O status `FAILED` ("erro permanente de infraestrutura, terminal, auditável") existia no domínio, mas nenhum fluxo o produzia | mensagem que esgotava as entregas ia para a DLQ sem deixar registro no banco | na última entrega, o consumer grava `FAILED` antes da DLQ (seção 8) |
+| Idempotency key única globalmente | o 409 vazava o id da transação de outro provedor, e um provedor podia ocupar keys alheias | unicidade por `(provider_id, idempotency_key)` (seção 7) |
+| A aplicação conectava como superusuário | podia desligar triggers e alterar o ledger, contornando as garantias "no schema" | papel `wager_app` com privilégio mínimo (seção 12) |
+| WIN de uma aposta já estornada era creditado | prêmio pago sobre rodada cancelada | `REFERENCE_REVERSED` (seção 5.4) |
+| Replay de pendência já resolvida devolvia o estado atual sem isso estar documentado | ambiguidade com "resultado original" | decisão documentada (seção 7) |
+
+Bateria depois das correções: suíte completa (385 testes) rodada 3 vezes seguidas sem falha; as três contraprovas falharam como esperado; teste de carga A/B sem regressão ([docs/LOAD_TEST.md](docs/LOAD_TEST.md)).
 
 **Comportamento conhecido, não tratado como brecha:** um provedor pode enviar vários `WIN` para a mesma `BET` com ids externos diferentes (rodadas com prêmios múltiplos, como free spins). Cada um credita. A idempotência protege contra a **mesma** operação repetida, não contra operações distintas legítimas.
 

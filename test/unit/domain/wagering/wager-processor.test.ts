@@ -105,6 +105,18 @@ describe('WIN', () => {
       failureCode: FailureCode.ReferenceMismatch,
     });
   });
+
+  test.each([Kind.Win, Kind.Loss])('%s de aposta já estornada: REFERENCE_REVERSED, sem crédito', (kind) => {
+    const { wallet, ledger } = scenario('100.00');
+    const bet = processedBet(wallet, ledger, '25.00');
+    const versionBefore = wallet.version;
+    const tx = makeTx(kind, { amount: '50.00', referenceExternalTransactionId: bet.externalTransactionId });
+    expect(processTx(wallet, ledger, tx, { reference: bet, referenceAlreadyReversed: true })).toMatchObject({
+      status: Status.Rejected,
+      failureCode: FailureCode.ReferenceReversed,
+    });
+    expect(wallet.version).toBe(versionBefore);
+  });
 });
 
 describe('LOSS', () => {

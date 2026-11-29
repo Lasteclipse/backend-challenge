@@ -52,6 +52,9 @@ services:
   app:
     <<: *app-base
     command: ["bun", "src/main.ts"]
+    environment:
+      # Papel com privilégio mínimo (sem DELETE, sem TRUNCATE, sem DDL); o migrate usa o dono.
+      DATABASE_URL: postgres://wager_app:wager_app@postgres:5432/wager
     deploy:
       replicas: 3
     restart: unless-stopped

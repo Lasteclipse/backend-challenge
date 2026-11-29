@@ -25,7 +25,8 @@ export interface WalletRepository {
 
 export interface WagerTransactionRepository {
   findById(id: string): Promise<WagerTransaction | undefined>;
-  findByIdempotencyKey(idempotencyKey: string): Promise<WagerTransaction | undefined>;
+  /** Busca pela key DENTRO do provedor: cada provedor tem seu próprio espaço de keys. */
+  findByIdempotencyKey(providerId: string, idempotencyKey: string): Promise<WagerTransaction | undefined>;
   findByProviderExternalId(providerId: string, externalTransactionId: string): Promise<WagerTransaction | undefined>;
   /** `observedBalance`: saldo da wallet quando a transação foi decidida (devolvido no replay). */
   insert(transaction: WagerTransaction, at: Date, observedBalance?: Money): Promise<void>;

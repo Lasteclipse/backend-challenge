@@ -135,6 +135,50 @@ describe('Brechas corrigidas na revisão', () => {
   });
 });
 
+describe('Pegadinhas do enunciado (segunda revisão)', () => {
+  test('mesma Idempotency-Key em provedores diferentes: espaços separados, sem vazar a transação do outro', async () => {
+    const wallet = await newWallet(app, '100.00');
+    const key = `shared-${wallet.id}`;
+    const fromA = await app.processWager.execute(
+      command(wallet, 'BET', { providerId: 'provider-a', externalTransactionId: 'ext-1', idempotencyKey: key, amount: '10.00' }),
+    );
+    const fromB = await app.processWager.execute(
+      command(wallet, 'BET', { providerId: 'provider-b', externalTransactionId: 'ext-1', idempotencyKey: key, amount: '20.00' }),
+    );
+    // Cada provedor tem a sua operação, decidida de verdade (nenhum replay, nenhum conflito).
+    expect(fromA).toMatchObject({ status: 'PROCESSED', idempotentReplay: false });
+    expect(fromB).toMatchObject({ status: 'PROCESSED', idempotentReplay: false });
+    expect(fromB.transactionId).not.toBe(fromA.transactionId);
+    const { wallet: w } = await expectConsistent(db.orm, wallet.id);
+    expect(w.balance.toJSON().amount).toBe('70.00');
+  });
+
+  test('WIN de aposta já estornada: REFERENCE_REVERSED, sem crédito', async () => {
+    const wallet = await newWallet(app, '100.00');
+    const bet = command(wallet, 'BET', { amount: '20.00' });
+    await app.processWager.execute(bet);
+    await app.processWager.execute(
+      command(wallet, 'REFUND', { amount: '20.00', referenceExternalTransactionId: bet.externalTransactionId }),
+    );
+    const win = await app.processWager.execute(
+      command(wallet, 'WIN', { amount: '500.00', referenceExternalTransactionId: bet.externalTransactionId }),
+    );
+    expect(win).toMatchObject({ status: 'REJECTED', failureCode: 'REFERENCE_REVERSED' });
+    const { wallet: w } = await expectConsistent(db.orm, wallet.id);
+    expect(w.balance.toJSON().amount).toBe('100.00');
+  });
+
+  test('replay de transação que estava pendente devolve o estado atual (já resolvida)', async () => {
+    const wallet = await newWallet(app, '100.00');
+    const bet = command(wallet, 'BET', { amount: '10.00' });
+    const refund = command(wallet, 'REFUND', { amount: '10.00', referenceExternalTransactionId: bet.externalTransactionId });
+    expect((await app.processWager.execute(refund)).status).toBe('PENDING_REFERENCE');
+    await app.processWager.execute(bet);
+    const replay = await app.processWager.execute(refund);
+    expect(replay).toMatchObject({ status: 'PROCESSED', idempotentReplay: true, balance: { amount: '100.00' } });
+  });
+});
+
 describe('Referências: casos de borda', () => {
   test('ROLLBACK do REFUND e depois novo REFUND da mesma BET: bloqueado (reversão única)', async () => {
     const wallet = await newWallet(app, '100.00');

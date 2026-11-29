@@ -96,8 +96,8 @@ export async function settleAgainstLockedWallet(
   const reference = tx.referenceExternalTransactionId
     ? await repos.transactions.findByProviderExternalId(tx.providerId, tx.referenceExternalTransactionId)
     : undefined;
-  const referenceAlreadyReversed =
-    reference && tx.requiresReference() ? await repos.transactions.isReversed(reference.id) : false;
+  // Vale para estornos (não reverter duas vezes) e para WIN/LOSS (não liquidar rodada cancelada).
+  const referenceAlreadyReversed = reference ? await repos.transactions.isReversed(reference.id) : false;
 
   const previousStatus = tx.status;
   const versionBefore = wallet.version;
