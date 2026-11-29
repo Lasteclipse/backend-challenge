@@ -227,7 +227,7 @@ Com a stack no ar:
 bash scripts/chaos.sh
 ```
 
-Roda carga por HTTP e pela fila ao mesmo tempo e, no meio, mata uma réplica com `SIGKILL`, reinicia o PostgreSQL e sobe a réplica de novo. No fim, confere operação por operação: toda resposta definitiva bate com o banco, nenhuma mensagem sumiu, todo evento foi publicado e cada carteira tem saldo = 1000 − apostas = ledger. Sai com código 1 se algo falhar, inclusive uma única resposta 500. Resultado em [`ARCHITECTURE.md`, seção 16](ARCHITECTURE.md#16-revisão-de-brechas).
+Roda carga por HTTP e pela fila ao mesmo tempo e, no meio, mata uma réplica com `SIGKILL`, reinicia o PostgreSQL, sobe a réplica de novo, pausa o SQS (e confere que o `/metrics` continua respondendo) e pausa o Keycloak. No fim, confere operação por operação: toda resposta definitiva bate com o banco, nenhuma mensagem sumiu, todo evento foi publicado e cada carteira tem saldo = 1000 − apostas = ledger. Sai com código 1 se algo falhar, inclusive uma única resposta 500. Resultado em [`ARCHITECTURE.md`, seção 16](ARCHITECTURE.md#16-revisão-de-brechas).
 
 ### Teste de carga
 

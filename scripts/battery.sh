@@ -23,8 +23,8 @@ docker compose run --rm tools bun run test:e2e
 step "carga"
 docker compose run --rm tools bun run test:load | grep -E '^\| (Throughput|Taxa de erro|Conflitos|Outbox lag)|Correção'
 
-step "caos (réplica morta + restart do PostgreSQL)"
-bash scripts/chaos.sh | grep -E 'caos:|"http500"|"lost"|"consistent"|missingEvents|"verdict"'
+step "caos (réplica morta, restart do PostgreSQL, SQS e Keycloak pausados)"
+bash scripts/chaos.sh | grep -E 'caos:|FALHOU|"http500"|"lost"|"consistent"|missingEvents|"verdict"'
 
 step "balancete depois de tudo"
 docker compose run --rm tools bun -e "

@@ -20,6 +20,8 @@ export interface OutboxPublisherOptions {
   /** Ponto de injeção de falha para testes: roda depois do SendMessage e antes de marcar publicado. */
   afterSend?: (eventId: string) => Promise<void>;
   observer?: { onPublished?(count: number): void; onFailed?(count: number): void };
+  /** Tempo máximo de cada envio ao SQS (padrão 5 s). */
+  sendTimeoutMs?: number;
 }
 
 /**
@@ -113,6 +115,10 @@ export class OutboxPublisher {
                     };
                   }),
                 }),
+                // O envio roda com a transação da outbox aberta: um SQS pendurado não pode
+                // segurar a conexão e os locks indefinidamente. Estourou → falha comum,
+                // reagendada com backoff, e a transação termina.
+                { abortSignal: AbortSignal.timeout(this.options.sendTimeoutMs ?? 5_000) },
               ),
           );
           // Falha parcial: o SQS devolve quais entradas não entraram.

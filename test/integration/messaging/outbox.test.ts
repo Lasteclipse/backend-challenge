@@ -318,3 +318,46 @@ describe('Tracing na outbox', () => {
     }
   });
 });
+
+describe('SQS que não responde', () => {
+  test('envio pendurado vira falha comum: estoura o tempo, reagenda com backoff e solta a transação', async () => {
+    // Cliente SQS que aceita a chamada e nunca responde (como uma conexão pendurada),
+    // mas respeita o abortSignal, como o SDK real.
+    const hangingSqs = {
+      send: (_cmd: unknown, opts?: { abortSignal?: AbortSignal }) =>
+        new Promise((_, reject) => {
+          opts?.abortSignal?.addEventListener('abort', () => reject(new Error('Request aborted')));
+        }),
+    } as unknown as ConstructorParameters<typeof OutboxPublisher>[1];
+
+    const q = await createTestQueues('outbox-hang');
+    try {
+      await drain(new OutboxPublisher(app.uow, q.sqs, { eventsQueueUrl: q.eventsUrl }));
+      const wallet = await newWallet(app, '100.00');
+      await app.processWager.execute(command(wallet, 'BET', { amount: '1.00' }), { correlationId: 'corr-hang' });
+
+      const publisher = new OutboxPublisher(app.uow, hangingSqs, { eventsQueueUrl: q.eventsUrl, sendTimeoutMs: 300 });
+      const started = performance.now();
+      await publisher.publishBatch();
+      expect(performance.now() - started).toBeLessThan(3_000); // não ficou pendurado
+
+      const rows = await db.orm.em.fork().execute<Array<{ attempts: number; next_attempt_at: Date | null; published_at: Date | null; last_error: string }>>(
+        `select attempts, next_attempt_at, published_at, last_error from outbox_messages where payload->>'correlationId' = 'corr-hang'`,
+      );
+      expect(rows.length).toBe(2);
+      for (const r of rows) {
+        expect(r.published_at).toBeNull();
+        expect(r.attempts).toBe(1);
+        expect(r.next_attempt_at).not.toBeNull();
+        expect(r.last_error).toMatch(/abort/i);
+      }
+      // Com o SQS de volta, o evento sai normalmente depois do backoff.
+      // Fim do backoff para tudo o que ficou pendente (inclui os 2 eventos da abertura da carteira).
+      await db.orm.em.fork().execute(`update outbox_messages set next_attempt_at = now() where published_at is null`);
+      await drain(new OutboxPublisher(app.uow, q.sqs, { eventsQueueUrl: q.eventsUrl }));
+      expect(await pendingCount()).toBe(0);
+    } finally {
+      await q.destroy();
+    }
+  });
+});

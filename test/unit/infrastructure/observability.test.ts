@@ -31,7 +31,7 @@ describe('Registro de métricas (formato Prometheus)', () => {
     expect(text).toContain('lat_seconds_count 3');
   });
 
-  test('gauge lido na hora da coleta; fonte com erro mantém o último valor', async () => {
+  test('gauge lido na hora da coleta; fonte com erro faz a série sumir (nunca repete valor velho)', async () => {
     const r = new MetricsRegistry();
     let fail = false;
     let value = 7;
@@ -42,7 +42,10 @@ describe('Registro de métricas (formato Prometheus)', () => {
     expect(await r.render()).toContain('outbox_pending_messages 7');
     value = 9;
     fail = true;
-    expect(await r.render()).toContain('outbox_pending_messages 7');
+    // Sem a fonte, não há número: o 7 de antes não pode aparecer como se fosse atual.
+    const during = await r.render();
+    expect(during).not.toMatch(/^outbox_pending_messages \d/m);
+    expect(during).toContain('# TYPE outbox_pending_messages gauge');
     fail = false;
     expect(await r.render()).toContain('outbox_pending_messages 9');
   });

@@ -630,6 +630,8 @@ Uma linha JSON por evento (`src/infrastructure/observability/logger.ts`), com `l
 
 As rotas entram nas métricas pelo **padrão** (`/wallets/:walletId`), não pela URL, para ids não multiplicarem as séries. O status vem do evento `finish` da resposta, que já tem o status final mesmo quando o filtro de erro responde.
 
+**Coleta que não trava e não mente.** Os gauges de fonte externa (outbox pendente e lag, lidos do banco; profundidade da DLQ, lida do SQS) são lidos na hora do scrape, com **1 s de limite cada** (a chamada ao SQS é cancelada junto). Se a fonte falha ou demora, **a série some** daquela coleta, em vez de repetir o último valor como se fosse atual, e a falha conta em `metrics_collector_failures_total{collector}`. O resto do `/metrics` sai normalmente. Antes, com o SQS parado, o `/metrics` inteiro ficava pendurado: o Prometheus perdia todas as métricas justamente durante a queda, e o alerta que disparava era o falso "réplica fora".
+
 **Por instância:** contadores e histogramas ficam na memória de cada réplica. O Prometheus faz o scrape de cada instância e agrega com `sum()`. Gauges de fonte compartilhada (outbox, DLQ) mostram o mesmo valor em todas. O `/metrics` fica aberto como os health checks; em produção, restrito à rede interna.
 
 ### Health checks
@@ -749,6 +751,25 @@ A terceira passada olhou o que ficava **fora** das regras de negócio: o que o b
 | `idempotencyKey` numérica na fila era convertida em string | a mensagem era aceita com uma key que o provedor não mandou | recusada como payload inválido |
 
 Bateria depois das correções: suíte completa (397 testes) rodada 3 vezes seguidas sem falha; contraprovas: sem a checagem da inbox, 1 teste falha; sem os triggers de guarda, 8 falham. A stack recebeu a migration nova, e o teste de carga completo deu 0 erros e 201/201 carteiras consistentes ([docs/LOAD_TEST.md](docs/LOAD_TEST.md), rodada 5).
+
+### Quinta revisão: código novo e indisponibilidade do SQS e do Keycloak
+
+O enunciado diz que "PostgreSQL e SQS podem ficar temporariamente indisponíveis", mas o caos só derrubava o PostgreSQL. Agora ele também pausa o SQS e o Keycloak no meio da carga. A pausa deixa o processo congelado (aceita a conexão e não responde), que é o pior caso para timeouts.
+
+| Achado | Efeito | Correção |
+|---|---|---|
+| O extrato da carteira listava transações de todos os provedores para qualquer provedor | um provedor via valores do outro | extrato só para a operação (seção 15) |
+| O sampler respeitava a flag "não amostrado" do `traceparent` do cliente | o cliente escondia as próprias requisições dos traces | sampler `AlwaysOn` (seção 14) |
+| `typ` do token não conferido | só a audiência barrava ID token e refresh token | só `typ: Bearer` |
+| Falhas de autenticação sem métrica | enxurrada de tokens inválidos invisível | `auth_failures_total{reason}` |
+| Com o SQS parado, o `/metrics` não respondia | métricas e alertas perdidos durante a queda | 1 s de limite por coletor, série ausente em vez de travar |
+| O gauge com fonte fora repetia o último valor | número velho apresentado como atual | a série some, e a falha é contada |
+| Cliente SQS sem timeout, e o publisher envia com a transação aberta | um SQS pendurado podia travar o publisher (e a conexão) para sempre | timeout no cliente (3 s para conectar, 30 s por requisição) e 5 s por envio da outbox; estourou → falha comum, com backoff |
+| Um pool de conexões só para API e workers | outbox lag de até 14,6 s em saturação | pool próprio dos workers (seção 13) |
+
+Com o **Keycloak pausado**, nada muda para quem já tem token: as chaves públicas ficam em cache (até 10 min), e a validação não depende do IdP a cada requisição. Só a emissão de tokens novos para. Com o **SQS pausado**, a API continua respondendo 200 (a outbox acumula e esvazia quando ele volta), o consumer retoma sozinho e o `/metrics` responde em cerca de 1 s, sem a profundidade da DLQ.
+
+Provas: um teste de unidade com um coletor que nunca responde; um teste de integração com um cliente SQS que aceita o envio e nunca responde (a publicação estoura o tempo, reagenda e sai depois); e o caos, que pausa o SQS e falha se o `/metrics` não responder. Rodado contra a versão anterior, o caos acusou "/metrics sem resposta em 5 s"; com a correção, "200 em 1018 ms". Também foi ligado `noUnusedLocals`/`noUnusedParameters` no TypeScript (havia um import morto).
 
 ### Quarta revisão: segurança e caos
 

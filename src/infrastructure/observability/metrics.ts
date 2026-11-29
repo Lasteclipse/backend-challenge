@@ -33,20 +33,50 @@ export const metrics = {
   reconciliationDivergences: registry.counter('reconciliation_divergences_total', 'Reconciliações que encontraram saldo divergente do ledger'),
   httpRequests: registry.counter('http_requests_total', 'Requisições HTTP por rota e status'),
   httpDuration: registry.histogram('http_request_duration_seconds', 'Duração das requisições HTTP'),
+  collectorFailures: registry.counter('metrics_collector_failures_total', 'Leituras de gauge que falharam ou passaram do tempo, por coletor'),
 };
 
 type Collect = () => Promise<number>;
 const collectors: { outboxPending?: Collect; outboxLagSeconds?: Collect; dlqDepth?: Collect } = {};
 
+/**
+ * Tempo máximo de cada leitura de fonte externa na coleta. Achado no teste de
+ * indisponibilidade: com o SQS parado, a leitura da DLQ ficava pendurada e o
+ * /metrics inteiro não respondia. O Prometheus perdia TODAS as métricas
+ * justamente durante a queda (e o alerta que disparava era "réplica fora").
+ * Agora a leitura que falha ou demora some só daquele gauge, conta em
+ * metrics_collector_failures_total, e o resto do /metrics sai normalmente.
+ */
+export const COLLECT_TIMEOUT_MS = 1_000;
+
+async function sample(name: string, collect: Collect | undefined): Promise<Array<{ value: number }>> {
+  if (!collect) return [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const value = await Promise.race([
+      collect(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('timeout')), COLLECT_TIMEOUT_MS);
+      }),
+    ]);
+    return [{ value }];
+  } catch {
+    metrics.collectorFailures.inc({ collector: name });
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export const gauges: Record<'outboxPending' | 'outboxLag' | 'dlqDepth', Gauge> = {
-  outboxPending: registry.gauge('outbox_pending_messages', 'Eventos aguardando publicação', async () =>
-    collectors.outboxPending ? [{ value: await collectors.outboxPending() }] : [],
+  outboxPending: registry.gauge('outbox_pending_messages', 'Eventos aguardando publicação', () =>
+    sample('outbox_pending', collectors.outboxPending),
   ),
-  outboxLag: registry.gauge('outbox_lag_seconds', 'Idade do evento pendente mais antigo', async () =>
-    collectors.outboxLagSeconds ? [{ value: await collectors.outboxLagSeconds() }] : [],
+  outboxLag: registry.gauge('outbox_lag_seconds', 'Idade do evento pendente mais antigo', () =>
+    sample('outbox_lag', collectors.outboxLagSeconds),
   ),
-  dlqDepth: registry.gauge('sqs_dead_letter_queue_messages', 'Mensagens na DLQ agora', async () =>
-    collectors.dlqDepth ? [{ value: await collectors.dlqDepth() }] : [],
+  dlqDepth: registry.gauge('sqs_dead_letter_queue_messages', 'Mensagens na DLQ agora', () =>
+    sample('dlq_depth', collectors.dlqDepth),
   ),
 };
 

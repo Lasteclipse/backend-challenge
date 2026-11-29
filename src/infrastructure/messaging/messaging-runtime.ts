@@ -5,7 +5,7 @@ import {
   type OnApplicationBootstrap,
 } from '@nestjs/common';
 import { GetQueueAttributesCommand, GetQueueUrlCommand, type SQSClient } from '@aws-sdk/client-sqs';
-import { registerCollectors } from '../observability/metrics.ts';
+import { COLLECT_TIMEOUT_MS, registerCollectors } from '../observability/metrics.ts';
 import type { UnitOfWork } from '../../application/ports/unit-of-work.ts';
 import { ConsumeWagerMessageUseCase } from '../../application/use-cases/consume-wager-message.ts';
 import { ProcessWagerTransactionUseCase } from '../../application/use-cases/process-wager-transaction.ts';
@@ -82,6 +82,8 @@ export class MessagingRuntime implements OnApplicationBootstrap, BeforeApplicati
       dlqDepth: async () => {
         const attrs = await this.sqs.send(
           new GetQueueAttributesCommand({ QueueUrl: deadLetterQueueUrl, AttributeNames: ['ApproximateNumberOfMessages'] }),
+          // Cancela a requisição junto com o timeout da coleta: scrapes com o SQS parado não acumulam chamadas penduradas.
+          { abortSignal: AbortSignal.timeout(COLLECT_TIMEOUT_MS) },
         );
         return Number(attrs.Attributes?.ApproximateNumberOfMessages ?? 0);
       },

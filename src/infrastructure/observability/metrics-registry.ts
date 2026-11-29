@@ -56,13 +56,23 @@ export class Gauge implements Metric {
     this.values.set(labelKey(labels), value);
   }
 
+  /** Calculado na hora da coleta (fonte externa)? */
+  get collected(): boolean {
+    return this.collect !== undefined;
+  }
+
   async render(): Promise<string[]> {
     const out = [`# HELP ${this.name} ${this.help}`, `# TYPE ${this.name} gauge`];
     if (this.collect) {
+      // Cada leitura substitui a anterior. Fonte indisponível → a série SOME
+      // (o Prometheus marca como ausente), em vez de repetir um valor velho
+      // como se fosse atual: "7 pendentes" de 10 minutos atrás engana mais
+      // do que nenhum número.
+      this.values.clear();
       try {
         for (const s of await this.collect()) this.values.set(labelKey(s.labels ?? {}), s.value);
       } catch {
-        // Fonte indisponível (ex.: SQS fora): mantém o último valor conhecido.
+        /* série ausente nesta coleta */
       }
     }
     for (const [key, value] of this.values) out.push(line(this.name, key, value));
@@ -123,7 +133,11 @@ export class MetricsRegistry {
   }
 
   async render(): Promise<string> {
-    const parts = await Promise.all(this.metrics.map((m) => m.render()));
+    // Primeiro os gauges calculados na hora (podem incrementar contadores, como
+    // o de falhas de coleta); depois o resto, já com esses contadores em dia.
+    const collected = this.metrics.filter((m) => m instanceof Gauge && m.collected);
+    const first = new Map(await Promise.all(collected.map(async (m) => [m, await m.render()] as const)));
+    const parts = await Promise.all(this.metrics.map((m) => first.get(m) ?? m.render()));
     return `${parts.flat().join('\n')}\n`;
   }
 

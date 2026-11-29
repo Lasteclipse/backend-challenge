@@ -48,6 +48,7 @@ const counters = {
   replayMismatches: 0,
   sqsSent: 0,
   sqsDuplicatesSent: 0,
+  sqsSendRetries: 0,
 };
 
 async function post(path: string, body: unknown, headers: Record<string, string> = {}, as = PROVIDER) {
@@ -182,14 +183,24 @@ async function main() {
           sqsBodies.push({ body, walletId });
           counters.sqsSent++;
         }
-        await sqs.send(
-          new SendMessageCommand({
-            QueueUrl: queueUrl,
-            MessageBody: body,
-            MessageGroupId: walletId,
-            MessageDeduplicationId: crypto.randomUUID(),
-          }),
-        );
+        // Produtor correto: com o SQS fora (o caos pausa o LocalStack), reenvia a
+        // MESMA mensagem até entrar. O dedupe id fixo por tentativa-lógica evita
+        // que um envio que entrou mas cuja resposta se perdeu vire duplicata no FIFO;
+        // se virar, a inbox da aplicação resolve.
+        const dedupeId = crypto.randomUUID();
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await sqs.send(
+              new SendMessageCommand({ QueueUrl: queueUrl, MessageBody: body, MessageGroupId: walletId, MessageDeduplicationId: dedupeId }),
+              { abortSignal: AbortSignal.timeout(3_000) },
+            );
+            break;
+          } catch {
+            counters.sqsSendRetries++;
+            if (attempt > 60) throw new Error('SQS não voltou em ~2 min');
+            await Bun.sleep(1000);
+          }
+        }
       }
       await Bun.sleep(Math.max(0, 100 - (Date.now() - tickStart)));
     }

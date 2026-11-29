@@ -6,7 +6,6 @@ import { TransientInfrastructureError } from '../../../src/application/errors.ts
 import { ConsumeWagerMessageUseCase } from '../../../src/application/use-cases/consume-wager-message.ts';
 import { ProcessWagerTransactionUseCase } from '../../../src/application/use-cases/process-wager-transaction.ts';
 import { SqsWagerConsumer, type SqsConsumerOptions } from '../../../src/infrastructure/messaging/sqs-wager-consumer.ts';
-import { PgUnitOfWork } from '../../../src/infrastructure/persistence/pg-unit-of-work.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { buildApp, command, expectConsistent, newWallet, statusCounts } from '../support/app.ts';
 import { approximateCount, createTestQueues, eventually, receiveAll, send, wagerEnvelope, type TestQueues } from '../support/sqs.ts';
