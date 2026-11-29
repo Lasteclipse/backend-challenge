@@ -46,6 +46,18 @@ export class IdempotencyConflictError extends ApplicationError {
 }
 
 /**
+ * O mesmo messageId já foi consumido com OUTRO conteúdo. Não é reentrega (o SQS
+ * reentrega o mesmo corpo): é erro do produtor. A mensagem não é processada e
+ * vai para a DLQ, em vez de ser descartada em silêncio como duplicata.
+ */
+export class InboxPayloadConflictError extends ApplicationError {
+  readonly code = 'INBOX_PAYLOAD_CONFLICT';
+  constructor(readonly messageId: string) {
+    super(`Message ${messageId} was already consumed with a different payload`);
+  }
+}
+
+/**
  * Falha temporária de infraestrutura (lock demorou, banco indisponível,
  * deadlock). Nada foi gravado; reenviar a mesma requisição é seguro.
  */

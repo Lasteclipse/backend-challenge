@@ -68,7 +68,7 @@ export class PgUnitOfWork implements UnitOfWork {
         });
       });
     } catch (err) {
-      const translated = translate(err);
+      const translated = translateDatabaseError(err);
       if (translated instanceof TransientInfrastructureError && translated.reason !== 'DATABASE_UNAVAILABLE') {
         metrics.lockConflicts.inc({ reason: translated.reason });
       }
@@ -95,7 +95,8 @@ function sqlState(err: unknown): string | undefined {
   return e?.sqlState ?? e?.code ?? e?.cause?.code;
 }
 
-function translate(err: unknown): unknown {
+/** Exportado para teste: erro do banco → erro da aplicação (transitório, unicidade) ou o próprio erro. */
+export function translateDatabaseError(err: unknown): unknown {
   if (err instanceof LockWaitTimeoutException) return new TransientInfrastructureError('LOCK_TIMEOUT', err);
   if (err instanceof DeadlockException) return new TransientInfrastructureError('DEADLOCK', err);
   const state = sqlState(err);
@@ -116,7 +117,24 @@ function constraintName(err: UniqueConstraintViolationException): string | undef
   return /unique constraint "([^"]+)"/.exec(err.message)?.[1];
 }
 
+const NETWORK_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'ECONNRESET', 'EPIPE']);
+
+/**
+ * Conexão perdida que o driver `pg` relata SEM SQLSTATE nem código de rede:
+ * acontece quando o PostgreSQL reinicia e o pool devolve uma conexão que já
+ * caiu. Achado no teste de caos (scripts/chaos.sh): sem isto, essas falhas
+ * viravam 500 em vez de 503 + Retry-After.
+ */
+const LOST_CONNECTION_MESSAGES =
+  /connection error and is not queryable|Client was closed and is not queryable|Connection terminated|Connection is closed/i;
+
 function isConnectionRefused(err: unknown): boolean {
-  const code = sqlState(err);
-  return code === 'ECONNREFUSED' || code === 'ENOTFOUND' || code === 'ETIMEDOUT' || code === 'ECONNRESET';
+  // Percorre a cadeia (o MikroORM embrulha o erro do driver em `cause`/`previous`).
+  for (let e = err as { cause?: unknown; previous?: unknown; message?: unknown } | undefined, depth = 0; e && depth < 5; depth++) {
+    const code = sqlState(e);
+    if (code && NETWORK_CODES.has(code)) return true;
+    if (typeof e.message === 'string' && LOST_CONNECTION_MESSAGES.test(e.message)) return true;
+    e = (e.cause ?? e.previous) as typeof e;
+  }
+  return false;
 }

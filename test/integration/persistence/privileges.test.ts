@@ -75,3 +75,50 @@ describe('Papel da aplicação (wager_app)', () => {
     ).rejects.toThrow(/no matching ledger entry/);
   });
 });
+
+describe('Papel da aplicação: registros imutáveis (terceira revisão)', () => {
+  test('com UPDATE em wager_transactions, ainda não reescreve uma transação decidida', async () => {
+    const app = buildApp(appOrm);
+    const wallet = await newWallet(app, '100.00');
+    const bet = await app.processWager.execute(command(wallet, 'BET', { amount: '10.00' }));
+    expect(bet.status).toBe('PROCESSED');
+    // status é coluna permitida ao papel: quem barra é o trigger (transação terminal).
+    await expect(
+      asApp(`update wager_transactions set updated_at = now() where id = '${bet.transactionId}'`),
+    ).rejects.toThrow(/terminal/);
+  });
+
+  test('com UPDATE em wallets, não troca o dono nem a moeda', async () => {
+    const app = buildApp(appOrm);
+    const wallet = await newWallet(app, '0.00');
+    // Duas barreiras: o papel não tem UPDATE nessas colunas, e o trigger (testado com o dono em constraints.test.ts) também recusa.
+    await expect(asApp(`update wallets set player_id = 'outro' where id = '${wallet.id}'`)).rejects.toThrow(/permission denied/);
+    await expect(asApp(`update wallets set currency = 'USD' where id = '${wallet.id}'`)).rejects.toThrow(/permission denied/);
+  });
+});
+
+describe('Papel da aplicação: UPDATE só por coluna (quarta revisão)', () => {
+  test.each([
+    ['forjar o payload de um evento da outbox', `update outbox_messages set payload = '{"forjado":true}'`],
+    ['trocar o tipo de um evento', `update outbox_messages set event_type = 'WalletBalanceChanged'`],
+    ['mexer na inbox (reprocessar mensagem)', `update inbox_messages set message_id = message_id || '-x'`],
+    ['trocar o dono da wallet', `update wallets set player_id = 'outro'`],
+    ['trocar o valor de uma transação', `update wager_transactions set amount = 1`],
+  ])('%s: permissão negada', async (_, sql) => {
+    await expect(asApp(sql)).rejects.toThrow(/permission denied/);
+  });
+
+  test('o fluxo completo continua funcionando com o UPDATE restrito (lock, saldo, status, outbox)', async () => {
+    const app = buildApp(appOrm);
+    const wallet = await newWallet(app, '100.00');
+    const bet = await app.processWager.execute(command(wallet, 'BET', { amount: '30.00' }));
+    expect(bet.status).toBe('PROCESSED');
+    // Pendente → resolvido: exercita o UPDATE de status e do agendamento.
+    const refund = command(wallet, 'REFUND', { amount: '5.00', referenceExternalTransactionId: 'ainda-nao-chegou' });
+    expect((await app.processWager.execute(refund)).status).toBe('PENDING_REFERENCE');
+    const outboxIds = await asApp(`select id from outbox_messages limit 1`);
+    await asApp(`update outbox_messages set published_at = now() where id = ?`, [(outboxIds[0] as { id: string }).id]);
+    const { wallet: w } = await expectConsistent(appOrm, wallet.id);
+    expect(w.balance.toJSON().amount).toBe('70.00');
+  });
+});

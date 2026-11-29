@@ -102,4 +102,12 @@ export class PgInboxRepository implements InboxRepository {
     );
     return rows.length === 1;
   }
+
+  async findPayloadHash(consumerName: string, messageId: string): Promise<string | undefined> {
+    const rows = await this.em.execute<Array<{ payload_hash: string }>>(
+      `select payload_hash from inbox_messages where consumer_name = ? and message_id = ?`,
+      [consumerName, messageId],
+    );
+    return rows[0]?.payload_hash;
+  }
 }

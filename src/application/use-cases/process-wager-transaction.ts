@@ -74,7 +74,15 @@ export class ProcessWagerTransactionUseCase {
 
   /** Validação de formato antes de abrir transação: payload inválido nunca toca o banco. */
   parse(raw: ProcessWagerCommand): ParsedWagerCommand {
+    // Todos os identificadores antes de qualquer consulta: providerId e a key
+    // entram na busca de idempotência, que roda antes de WagerTransaction.create.
     requireNonEmpty(raw.idempotencyKey, 'idempotencyKey');
+    for (const field of ['providerId', 'externalTransactionId', 'playerId', 'roundId', 'gameId'] as const) {
+      requireNonEmpty(raw[field], field);
+    }
+    if (raw.referenceExternalTransactionId !== undefined) {
+      requireNonEmpty(raw.referenceExternalTransactionId, 'referenceExternalTransactionId');
+    }
     // walletId vai para uma coluna uuid: formato inválido seria erro do banco (500), não 400.
     const command: ProcessWagerCommand = { ...raw, walletId: requireUuid(raw.walletId, 'walletId') };
     if (!EXTERNAL_KINDS.includes(command.kind as WagerTransactionKind)) {

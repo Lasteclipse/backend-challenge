@@ -37,9 +37,16 @@ describe('Migrations', () => {
       'Migration20261129000000_ReferenceRetry',
       'Migration20261129120000_ProviderScopedIdempotency',
       'Migration20261129130000_AppRole',
+      'Migration20261129140000_ImmutableRecords',
+      'Migration20261129150000_AppColumnPrivileges',
     ]);
     expect(await existingTables()).toEqual(TABLES);
-    expect(await existingFunctions()).toEqual(['ledger_reject_mutation', 'wallets_require_matching_ledger']);
+    expect(await existingFunctions()).toEqual([
+      'ledger_reject_mutation',
+      'wager_tx_guard_mutation',
+      'wallets_guard_identity',
+      'wallets_require_matching_ledger',
+    ]);
   });
 
   test('rodar up de novo não aplica nada (idempotente)', async () => {
@@ -53,13 +60,38 @@ describe('Migrations', () => {
     return row!.ok;
   };
 
+  const appCanColumn = async (privilege: string, table: string, column: string) => {
+    const [row] = await db.orm.em
+      .fork()
+      .execute<Array<{ ok: boolean }>>(`select has_column_privilege('wager_app', ?, ?, ?) as ok`, [table, column, privilege]);
+    return row!.ok;
+  };
+
   test('o papel da aplicação tem só os privilégios necessários', async () => {
     expect(await appCan('INSERT', 'wallet_ledger_entries')).toBe(true);
     expect(await appCan('UPDATE', 'wallet_ledger_entries')).toBe(false);
     expect(await appCan('DELETE', 'wallet_ledger_entries')).toBe(false);
     expect(await appCan('TRUNCATE', 'wallet_ledger_entries')).toBe(false);
-    expect(await appCan('UPDATE', 'wallets')).toBe(true);
+    // UPDATE só por coluna (Migration20261129150000_AppColumnPrivileges).
+    expect(await appCan('UPDATE', 'wallets')).toBe(false);
+    expect(await appCanColumn('UPDATE', 'wallets', 'balance')).toBe(true);
+    expect(await appCanColumn('UPDATE', 'wallets', 'player_id')).toBe(false);
+    expect(await appCanColumn('UPDATE', 'outbox_messages', 'published_at')).toBe(true);
+    expect(await appCanColumn('UPDATE', 'outbox_messages', 'payload')).toBe(false);
+    expect(await appCan('UPDATE', 'inbox_messages')).toBe(false);
     expect(await appCan('DELETE', 'wallets')).toBe(false);
+  });
+
+  test('down dos privilégios por coluna volta o UPDATE na tabela inteira', async () => {
+    await db.orm.migrator.down();
+    expect(await appCan('UPDATE', 'wallets')).toBe(true);
+    expect(await appCan('UPDATE', 'outbox_messages')).toBe(true);
+  });
+
+  test('down da imutabilidade remove só os triggers de guarda', async () => {
+    await db.orm.migrator.down();
+    expect(await existingFunctions()).toEqual(['ledger_reject_mutation', 'wallets_require_matching_ledger']);
+    expect(await appCan('SELECT', 'wallets')).toBe(true);
   });
 
   test('down de uma migration desfaz só a última (os GRANTs do papel)', async () => {

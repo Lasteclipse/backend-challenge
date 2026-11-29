@@ -331,6 +331,8 @@ Detalhes da classificação:
 
 Inbox: `INSERT … ON CONFLICT DO NOTHING` em `(consumer_name, message_id)`, como **primeiro** passo da transação. Se duas réplicas recebem a mesma mensagem ao mesmo tempo, o INSERT da segunda espera o COMMIT da primeira e então não insere nada: a segunda dá ack como duplicata.
 
+**`messageId` reaproveitado com outro conteúdo não é duplicata.** A inbox guarda o hash do conteúdo de negócio da mensagem (tipo + `idempotencyKey` + `payloadHash` da operação). Uma reentrega do SQS traz o mesmo corpo; um reenvio do produtor com outro `occurredAt` ou outra formatação de JSON tem o mesmo hash e continua sendo duplicata. Mas o mesmo `messageId` com **outra operação** é erro do produtor: em vez de ser descartada em silêncio como duplicata (a operação nova nunca aconteceria, e ninguém saberia), a mensagem vai para a DLQ com `INBOX_PAYLOAD_CONFLICT`, sem gravar nada.
+
 **Shutdown:** no `SIGTERM`, `MessagingRuntime.beforeApplicationShutdown` roda antes de fechar o banco. O consumer interrompe o long polling, devolve imediatamente (visibilidade 0) as mensagens recebidas e ainda não iniciadas, termina a que está em andamento (até 25 s) e só então a aplicação fecha. O Compose dá 30 s (`stop_grace_period`).
 
 Provas (LocalStack + PostgreSQL reais):
@@ -342,7 +344,9 @@ Provas (LocalStack + PostgreSQL reais):
 | Worker morto depois do commit e antes do ack | reentrega detectada pela inbox; 1 débito |
 | Falha transitória 2 vezes | processada na 3ª entrega, sem DLQ |
 | Falha transitória que nunca passa (`maxReceiveCount` 2) | o SQS move para a DLQ; nada gravado |
-| JSON inválido, `OPENING`, wallet inexistente | DLQ direto, com `failureCode`; nada gravado |
+| JSON inválido, `OPENING`, wallet inexistente, `idempotencyKey` que não é string | DLQ direto, com `failureCode`; nada gravado |
+| Mesmo `messageId` com outra operação | DLQ com `INBOX_PAYLOAD_CONFLICT`; a operação nova não é aplicada |
+| Mesmo `messageId`, mesmo conteúdo, outro `occurredAt` e outra formatação | duplicata; 1 débito |
 | Aposta sem saldo | `REJECTED` e ack; DLQ vazia |
 | Falha no último passo (gravação da outbox) | transação, saldo, ledger e inbox desfeitos juntos; a reentrega grava tudo |
 | `stop()` com mensagem em andamento e outras no lote | a em andamento termina; as outras voltam e outra instância processa |
@@ -431,6 +435,13 @@ Um `REFUND` ou `ROLLBACK` cuja referência ainda não existe fica em `PENDING_RE
 
 Todo erro sai no mesmo formato: `{ "error": { "code": "...", "message": "..." } }`, montado num único filtro (`src/interfaces/http/http-error.filter.ts`). Erro inesperado devolve `INTERNAL_ERROR` genérico e não vaza a mensagem interna, que pode conter dado financeiro.
 
+**Respostas do próprio nginx seguem o mesmo contrato.** Quando a requisição não chega a nenhuma réplica, quem responde é o nginx, e por padrão ele devolve uma página HTML. Isso quebrava o contrato justamente na situação em que o provedor mais precisa decidir se reenvia. Em `docker/nginx.conf`:
+
+- corpo acima de 1 MB → `413` com `{ "error": { "code": "PAYLOAD_TOO_LARGE" } }`, igual ao que a aplicação devolve acima do limite dela;
+- nenhuma réplica respondeu (todas fora, reiniciando, ou timeout), ou seja, 502/504 → **`503` + `Retry-After`** com `TRANSIENT_FAILURE`/`UPSTREAM_UNAVAILABLE`. É falha transitória, e reenviar com a mesma key é seguro: se a operação chegou a ser gravada antes do timeout, o reenvio vira replay.
+
+Verificado na stack: com as réplicas paradas, `/health/live` pelo nginx responde 503 JSON com `Retry-After: 1`. O nginx não repete `POST` em outra réplica (`proxy_next_upstream` só repete requisições idempotentes).
+
 O corpo é lido em `request-parsing.ts`, que confere só a forma (tipos e presença). As regras de valor ficam no domínio e nos casos de uso, que valem igual para a fila. `amount` como número (`"amount": 25`) é recusado já na leitura.
 
 **Reconciliação provada com divergência real:** o teste corrompe o saldo de uma wallet direto no banco, desligando os triggers da sessão (só um superusuário consegue). O endpoint responde `consistent: false` com a diferença exata, registra o aviso e o saldo continua divergente: nada é corrigido em silêncio.
@@ -479,6 +490,8 @@ Taxonomia de `failureCode` (implementada em `src/domain/wagering/failure-code.ts
 | Aritmética do lançamento | `CHECK (balance_after = balance_before ± amount)` |
 | Lançamento na moeda da wallet | FK composta `(wallet_id, currency)` → `wallets (id, currency)` |
 | Ledger imutável | triggers que recusam `UPDATE`, `DELETE` e `TRUNCATE` |
+| Transação decidida não muda | trigger: linha `PROCESSED`/`REJECTED`/`FAILED` recusa qualquer `UPDATE`; campos de negócio (o que o provedor enviou e o hash) nunca mudam, nem pendentes; `DELETE` recusado |
+| Wallet não troca de dono nem de moeda | trigger: `id`, `player_id`, `currency` e `created_at` fixos; `DELETE` recusado |
 | **Toda mudança de saldo tem exatamente um lançamento, e vice-versa** | ver abaixo |
 | Estorno uma vez só | `UNIQUE` parcial em `reference_transaction_id` para `REFUND` e `ROLLBACK` processados (seção 5.4) |
 | Estado coerente da transação | `CHECK`: `failure_code` existe só em `REJECTED`/`FAILED`; `processed_at` só em `PROCESSED`; REFUND/ROLLBACK exigem referência; BET não aceita; valor positivo exceto LOSS |
@@ -505,6 +518,8 @@ Migrations versionadas e reversíveis (`up` e `down`) pelo MikroORM, aplicadas p
 | `Migration20261129000000_ReferenceRetry` | `reference_attempts` e `next_reference_attempt_at` para o worker de pendências (seção 10) |
 | `Migration20261129120000_ProviderScopedIdempotency` | key única por provedor (seção 7) |
 | `Migration20261129130000_AppRole` | papel `wager_app` com privilégio mínimo |
+| `Migration20261129140000_ImmutableRecords` | transação decidida e identidade da wallet imutáveis (triggers de guarda) |
+| `Migration20261129150000_AppColumnPrivileges` | `UPDATE` do papel `wager_app` só nas colunas operacionais (sem reescrever eventos da outbox nem a inbox) |
 
 O schema evoluiu com migrations novas, nunca editando uma já commitada.
 
@@ -644,6 +659,37 @@ Depois do projeto completo, o enunciado foi relido item por item. Cada achado ga
 
 Bateria depois das correções: suíte completa (385 testes) rodada 3 vezes seguidas sem falha; as três contraprovas falharam como esperado; teste de carga A/B sem regressão ([docs/LOAD_TEST.md](docs/LOAD_TEST.md)).
 
+### Terceira revisão: canais de entrada e registros de auditoria
+
+A terceira passada olhou o que ficava **fora** das regras de negócio: o que o banco aceita de quem tem permissão de escrita, o que a inbox faz com mensagens estranhas e o que o provedor recebe quando a requisição nem chega à aplicação. A API também foi sondada ao vivo com mais de 30 entradas malformadas: JSON inválido, corpo de 2 MB, `amount` numérico, `1e2`, `OPENING`, ids que não são UUID, cursor adulterado, `limit` fora da faixa, rota e método inexistentes. Todas devolveram o código e o formato esperados, menos o corpo de 2 MB, que saía em HTML do nginx (quarta linha abaixo).
+
+| Achado | Efeito | Correção |
+|---|---|---|
+| Uma transação `PROCESSED` podia ser reescrita por `UPDATE` (valor, tipo, status) por qualquer conexão com escrita, inclusive a da aplicação | trilha de auditoria alterável sem rastro; "terminal" só valia no código | trigger de guarda em `wager_transactions` (seção 12) |
+| Uma wallet podia trocar de `player_id` (e de moeda, se aberta com saldo zero) | carteira passada para outro jogador | trigger de guarda em `wallets` (seção 12) |
+| Mesmo `messageId` com outra operação era descartado como duplicata | operação do provedor sumia em silêncio | hash de conteúdo na inbox; conflito vai para a DLQ com `INBOX_PAYLOAD_CONFLICT` (seção 8) |
+| Respostas do nginx (corpo grande, réplicas fora) saíam em HTML, e 502/504 não diziam "reenvie" | provedor sem como decidir se reenvia | 413 e 503 + `Retry-After` em JSON (seção 11) |
+| `idempotencyKey` numérica na fila era convertida em string | a mensagem era aceita com uma key que o provedor não mandou | recusada como payload inválido |
+
+Bateria depois das correções: suíte completa (397 testes) rodada 3 vezes seguidas sem falha; contraprovas: sem a checagem da inbox, 1 teste falha; sem os triggers de guarda, 8 falham. A stack recebeu a migration nova, e o teste de carga completo deu 0 erros e 201/201 carteiras consistentes ([docs/LOAD_TEST.md](docs/LOAD_TEST.md), rodada 5).
+
+### Quarta revisão: segurança e caos
+
+| Achado | Correção |
+|---|---|
+| Portas do PostgreSQL (com o dono), do LocalStack e da API abertas em todas as interfaces | publicadas só em `127.0.0.1` |
+| `/metrics` público pelo nginx; `Server: nginx/1.27.5`, `X-Powered-By: Express`, `X-Upstream` com IP interno | `/metrics` bloqueado no nginx (inclusive `/METRICS`); cabeçalhos removidos; `nosniff` e `Cache-Control: no-store` |
+| NUL, caracteres de controle ou Unicode malformado em identificadores viravam 500 (e falso transitório na fila) | `requireNonEmpty` recusa; todos os ids validados antes de qualquer consulta |
+| `wager_app` com UPDATE na tabela inteira: podia forjar o `payload` de um evento da outbox | UPDATE só nas colunas operacionais (`Migration20261129150000_AppColumnPrivileges`) |
+| Teste de caos: conexão perdida no restart do PostgreSQL, sem SQLSTATE, virava 500 | reconhecida como transitória (503 + `Retry-After`) |
+| Teste de carga lia a outbox pelo nginx e engolia o erro (reportava 0) | lê direto das réplicas e falha alto |
+
+**Teste de caos** (`bash scripts/chaos.sh`): carga HTTP (40 usuários) e pela fila (30 msg/s, 15% reenvios) por 45 s, com SIGKILL numa réplica e restart do PostgreSQL no meio. Resultado: 9.085 transações, 0 respostas 500, 104 respostas 503 reenviadas com sucesso, 845 replays com o mesmo `transactionId`, nenhuma mensagem perdida, nenhum evento faltando e 60/60 carteiras com saldo = 1000 − apostas = ledger.
+
+**Achado de capacidade (não corrigido):** com 200 usuários por 60 s, a outbox chega a 10.700 pendentes (lag de 17 s), porque o publisher divide o pool de conexões com o HTTP. Ela esvazia em 4 s depois da carga. Nenhum evento se perde. Correção: pool próprio para os workers.
+
+**Decisão revisitada e mantida: estornar uma BET que já teve WIN.** `REFUND`/`ROLLBACK` de uma BET com `WIN` processado continua permitido (seção 5.4). Rejeitar quebraria o fluxo normal de cancelamento de rodada quando os dois ROLLBACK (do WIN e da BET) chegam fora de ordem: o da BET seria rejeitado de forma terminal, e o jogador perderia a aposta. O custo conhecido é que um provedor que estorne a BET **sem** desfazer o WIN paga as duas coisas; isso é erro do provedor e fica auditável no ledger, com as duas operações e a referência de cada uma.
+
 **Comportamento conhecido, não tratado como brecha:** um provedor pode enviar vários `WIN` para a mesma `BET` com ids externos diferentes (rodadas com prêmios múltiplos, como free spins). Cada um credita. A idempotência protege contra a **mesma** operação repetida, não contra operações distintas legítimas.
 
 ## 17. Limitações conhecidas
@@ -657,4 +703,4 @@ Bateria depois das correções: suíte completa (385 testes) rodada 3 vezes segu
 - **Reversão parcial** está fora de escopo, como define o enunciado: `REFUND` e `ROLLBACK` exigem o valor exato da referência.
 - **nginx** resolve as réplicas pelo DNS do Docker; é um balanceador para o ambiente local, não para produção.
 - **LocalStack fixado em 4.0** (seção 3).
-- **Capacidade medida num único notebook** (aplicação, banco, fila e gerador de carga dividindo a mesma CPU): ~265 req/s distribuídas e ~100 req/s numa mesma carteira, sem erros nem divergência. Gargalos e próximos passos em [docs/LOAD_TEST.md](docs/LOAD_TEST.md).
+- **Capacidade medida num único notebook** (aplicação, banco, fila e gerador de carga dividindo a mesma CPU): de ~180 a ~350 req/s distribuídas e de ~85 a ~125 req/s numa mesma carteira, conforme a sessão (o mesmo notebook varia bastante), sempre sem erros nem divergência. Gargalos e próximos passos em [docs/LOAD_TEST.md](docs/LOAD_TEST.md).

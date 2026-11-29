@@ -330,3 +330,43 @@ describe('Consumer SQS', () => {
     }
   });
 });
+
+describe('Inbox: messageId reaproveitado (terceira revisão)', () => {
+  const consume = () => new ConsumeWagerMessageUseCase(app.uow, new ProcessWagerTransactionUseCase(app.uow));
+
+  test('mesmo messageId com OUTRO conteúdo vai para a DLQ, em vez de sumir como duplicata', async () => {
+    const wallet = await newWallet(app, '100.00');
+    const first = betMessage(wallet, '10.00', `msg-reused-${wallet.id}`);
+    const second = betMessage(wallet, '30.00', first.envelope.messageId);
+
+    const a = await consume().execute(JSON.stringify(first.envelope));
+    expect(a).toMatchObject({ action: 'ack', reason: 'processed' });
+    const b = await consume().execute(JSON.stringify(second.envelope));
+    expect(b).toMatchObject({ action: 'dead-letter', code: 'INBOX_PAYLOAD_CONFLICT' });
+
+    // A segunda operação não foi aplicada nem registrada.
+    expect(await statusCounts(db.orm, wallet.id)).toEqual({ PROCESSED: 1 });
+    const { wallet: w } = await expectConsistent(db.orm, wallet.id);
+    expect(w.balance.toJSON().amount).toBe('90.00');
+  });
+
+  test('mesmo conteúdo com occurredAt e formatação diferentes continua sendo duplicata', async () => {
+    const wallet = await newWallet(app, '100.00');
+    const { envelope } = betMessage(wallet, '10.00');
+    expect(await consume().execute(JSON.stringify(envelope))).toMatchObject({ reason: 'processed' });
+
+    const resent = { ...envelope, occurredAt: new Date(Date.now() + 60_000).toISOString() };
+    const again = await consume().execute(JSON.stringify(resent, null, 2));
+    expect(again).toMatchObject({ action: 'ack', reason: 'duplicate' });
+    const { wallet: w } = await expectConsistent(db.orm, wallet.id);
+    expect(w.balance.toJSON().amount).toBe('90.00');
+  });
+
+  test('idempotencyKey que não é string é payload inválido (não é convertido)', async () => {
+    const wallet = await newWallet(app, '100.00');
+    const { envelope } = betMessage(wallet, '10.00');
+    const bad = { ...envelope, data: { ...envelope.data, idempotencyKey: 12345 } };
+    expect(await consume().execute(JSON.stringify(bad))).toMatchObject({ action: 'dead-letter', code: 'INVALID_ARGUMENT' });
+    expect(await statusCounts(db.orm, wallet.id)).toEqual({});
+  });
+});

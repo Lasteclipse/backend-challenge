@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import type { INestApplication } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 
 /**
@@ -18,7 +19,10 @@ beforeAll(async () => {
   process.env.WORKERS_ENABLED = 'false'; // a fila tem testes próprios; aqui só a API
   const { NestFactory } = await import('@nestjs/core');
   const { AppModule } = await import('../../../src/app.module.ts');
-  app = await NestFactory.create(AppModule, { logger: false });
+  const { applyHttpHardening } = await import('../../../src/interfaces/http/http-hardening.ts');
+  const nest = await NestFactory.create<NestExpressApplication>(AppModule, { logger: false });
+  applyHttpHardening(nest); // igual ao main.ts
+  app = nest;
   await app.listen(0, '127.0.0.1');
   const address = app.getHttpServer().address() as { port: number };
   base = `http://127.0.0.1:${address.port}`;
@@ -360,5 +364,51 @@ describe('Health', () => {
     const res = await call('GET', '/nao-existe');
     expect(res.status).toBe(404);
     expect(res.body.error.code).toBe('ROUTE_NOT_FOUND');
+  });
+});
+
+describe('Segurança HTTP (quarta revisão)', () => {
+  async function newWalletVia() {
+    const r = await call('POST', '/wallets', {
+      playerId: `sec-${crypto.randomUUID()}`,
+      initialBalance: { amount: '50.00', currency: 'BRL' },
+    });
+    expect(r.status).toBe(201);
+    return r.body as { id: string; playerId: string };
+  }
+
+  test('não anuncia a tecnologia e não deixa saldo em cache', async () => {
+    const w = await newWalletVia();
+    for (const path of [`/wallets/${w.id}`, `/wallets/${w.id}/ledger`, '/health/live', '/rota-inexistente']) {
+      const r = await call('GET', path);
+      expect(r.headers.get('x-powered-by')).toBeNull();
+      expect(r.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(r.headers.get('cache-control')).toBe('no-store');
+    }
+  });
+
+  test.each([
+    // [nome, valor no JSON, o mesmo valor já codificado na URL]
+    ['NUL', 'a\u0000b', 'a%00b'],
+    ['quebra de linha', 'a\nb', 'a%0Ab'],
+    ['surrogate solto', 'a\ud800b', 'a%ED%A0%80b'],
+    ['byte UTF-8 inválido', 'a\ud800b', 'a%FFb'],
+  ])('identificador com %s é 400, nunca 500 (nem chega ao banco)', async (_, bad, inUrl) => {
+    const created = await call('POST', '/wallets', { playerId: bad, initialBalance: { amount: '1.00', currency: 'BRL' } });
+    expect(created.status).toBe(400);
+
+    const w = await newWalletVia();
+    for (const field of ['providerId', 'externalTransactionId', 'roundId', 'gameId', 'playerId']) {
+      const body = {
+        providerId: 'p', externalTransactionId: `x-${crypto.randomUUID()}`, playerId: w.playerId, walletId: w.id,
+        roundId: 'r', gameId: 'g', kind: 'BET', money: { amount: '1.00', currency: 'BRL' }, [field]: bad,
+      };
+      const r = await call('POST', '/wagering/transactions', body, { 'Idempotency-Key': `p:${crypto.randomUUID()}` });
+      expect({ field, status: r.status }).toEqual({ field, status: 400 });
+    }
+    const lookup = await call('GET', `/providers/${inUrl}/wagering/transactions/x`);
+    expect(lookup.status).toBe(400);
+    // Nada foi debitado.
+    expect((await call('GET', `/wallets/${w.id}`)).body.balance.amount).toBe('50.00');
   });
 });

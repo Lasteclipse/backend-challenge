@@ -15,7 +15,7 @@ Bun 1.4 · TypeScript estrito · NestJS 12 · MikroORM 7 · PostgreSQL 16 · SQS
 ## Pré-requisitos
 
 - Docker com Docker Compose v2.
-- Portas livres: `3000` (API), `5432` (PostgreSQL), `4566` (LocalStack).
+- Portas livres: `3000` (API), `5432` (PostgreSQL), `4566` (LocalStack). Elas são publicadas só em `127.0.0.1`: sem autenticação, nada fica aberto para a rede local.
 
 Não é preciso instalar Bun nem Node: build, testes e typecheck rodam em containers.
 
@@ -102,7 +102,7 @@ Repetir a mesma chamada devolve a mesma resposta com `"idempotentReplay": true`,
 | `GET /wagering/transactions/:transactionId` | consultar transação |
 | `GET /providers/:providerId/wagering/transactions/:externalTransactionId` | consultar pelo id do provedor |
 | `GET /health/live`, `GET /health/ready` | liveness e readiness |
-| `GET /metrics` | métricas Prometheus |
+| `GET /metrics` | métricas Prometheus; só na rede interna (`app:3000/metrics`), o nginx não expõe |
 
 Códigos de resposta:
 
@@ -144,7 +144,7 @@ docker compose exec localstack awslocal sqs receive-message \
   --queue-url http://localstack:4566/000000000000/wager-events.fifo --max-number-of-messages 10
 ```
 
-Mensagens inválidas vão para `wager-transactions-dlq.fifo`, com o motivo nos atributos `failureCode` e `failureReason`.
+Mensagens inválidas vão para `wager-transactions-dlq.fifo`, com o motivo nos atributos `failureCode` e `failureReason`. Um `messageId` já consumido com outra operação também vai para a DLQ (`INBOX_PAYLOAD_CONFLICT`), em vez de ser descartado como duplicata.
 
 ## Testes
 
@@ -166,16 +166,26 @@ O que os testes provam, em resumo (detalhes em [`ARCHITECTURE.md`](ARCHITECTURE.
 | Exigência | Onde |
 |---|---|
 | `Money`, invariantes da `Wallet`, regras de cada operação, conflito de moeda, key com payload divergente | `test/unit` (inclui teste de propriedade com sequências aleatórias) |
-| Migrations reversíveis, cada constraint do schema e o privilégio mínimo do papel da aplicação | `test/integration/persistence` |
+| Migrations reversíveis, cada constraint do schema, transações decididas e identidade da wallet imutáveis, e o privilégio mínimo do papel da aplicação | `test/integration/persistence` |
 | Mesma aposta 50× em paralelo → 1 débito; duas apostas de 80 com saldo 100; hot wallet; wallets em paralelo | `test/integration/application/concurrency.test.ts` |
 | 3 processos independentes na mesma carteira | `test/integration/application/multi-process.test.ts` |
 | Processo morto (`SIGKILL`) no meio da transação; reinício | `test/integration/application/failures.test.ts` |
-| Inbox, redelivery, worker morto entre commit e ack, retry, DLQ, `FAILED` auditável, atomicidade, shutdown | `test/integration/messaging/consumer.test.ts` |
+| Inbox, redelivery, `messageId` reaproveitado com outro conteúdo, worker morto entre commit e ack, retry, DLQ, `FAILED` auditável, atomicidade, shutdown | `test/integration/messaging/consumer.test.ts` |
 | Outbox: publishers concorrentes, crash antes de marcar publicado, backoff | `test/integration/messaging/outbox.test.ts` |
 | `REFUND`/`ROLLBACK` antes da referência | `use-cases.test.ts`, `concurrency.test.ts`, `pending-reference-worker.test.ts` |
 | API de ponta a ponta, logs sem dados financeiros, métricas | `test/integration/http/api.test.ts` |
 
 Todo teste termina conferindo a invariante final: **saldo da carteira == saldo reconstruído pelo ledger**.
+
+### Teste de caos
+
+Com a stack no ar:
+
+```bash
+bash scripts/chaos.sh
+```
+
+Roda carga por HTTP e pela fila ao mesmo tempo e, no meio, mata uma réplica com `SIGKILL`, reinicia o PostgreSQL e sobe a réplica de novo. No fim, confere operação por operação: toda resposta definitiva bate com o banco, nenhuma mensagem sumiu, todo evento foi publicado e cada carteira tem saldo = 1000 − apostas = ledger. Sai com código 1 se algo falhar, inclusive uma única resposta 500. Resultado em [`ARCHITECTURE.md`, seção 16](ARCHITECTURE.md#16-revisão-de-brechas).
 
 ### Teste de carga
 

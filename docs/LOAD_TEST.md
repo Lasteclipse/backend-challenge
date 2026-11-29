@@ -106,6 +106,46 @@ Conclusões:
 - **A diferença para a rodada 2 é do ambiente:** o mesmo notebook rodou ~25% mais devagar nesta sessão (outros processos, temperatura). Por isso as comparações entre versões são feitas em A/B, na mesma janela de tempo, e não contra números de outra sessão.
 - Correção intacta em todas: 0 erros, 0 conflitos, todas as carteiras consistentes.
 
+### Rodada 5: depois da terceira revisão
+
+A terceira revisão adicionou triggers de guarda `BEFORE UPDATE` em `wallets` e `wager_transactions`, que disparam em toda aposta. Configuração padrão, 50 usuários virtuais:
+
+| Métrica | A. distribuído | B. hot wallet |
+|---|---|---|
+| Requisições | 10.740 em 30,3 s | 1.931 em 15,3 s |
+| Throughput | **354,3 req/s** | **125,9 req/s** |
+| Latência p50 / p95 / p99 | 131 / 265 / 338 ms | 385 / 692 / 869 ms |
+| Taxa de erro | 0% | 0% |
+| Conflitos de concorrência | 0 | 0 |
+| Espera pelo lock p95 | ≤ 50 ms | ≤ 500 ms |
+| Outbox lag máximo | 0,46 s | 0,21 s |
+| Carteiras consistentes | 201/201 | |
+
+- **Os triggers não têm custo perceptível.** Eles só comparam colunas da própria linha, sem consulta extra.
+- Estes são os melhores números de todas as rodadas, e não porque o código ficou mais rápido: é a mesma variação de ambiente da rodada 4, agora para cima. Por isso a conclusão é só "sem regressão", e não "ganho".
+- **Um caso a registrar:** a primeira medição, feita logo depois de recriar as réplicas, deu só 15 req/s na hot wallet, com espera pelo lock de até 5 s, mas 0 erros e 0 conflitos. Repetida um minuto depois, deu 107 e, na rodada completa acima, 126. A queda veio do ambiente recém-reiniciado (réplicas e banco aquecendo, cache frio), e não do código. A primeira tentativa dessa sessão ainda pegou as réplicas subindo: o nginx devolveu o 503 JSON novo, e o gerador de carga parou, como deveria.
+
+### Rodada 6: estresse longo, depois da quarta revisão
+
+200 usuários virtuais, 500 carteiras, 60 s no cenário A e 30 s no B.
+
+| Métrica | A. distribuído | B. hot wallet |
+|---|---|---|
+| Requisições | 18.721 em 60,5 s | 3.914 em 31,6 s |
+| Throughput | 309,2 req/s | 124,0 req/s |
+| Latência p50 / p95 / p99 | 585 / 1.018 / 2.550 ms | 1.596 / 1.880 / 2.001 ms |
+| Taxa de erro | 0% | 0% |
+| Conflitos de concorrência | 0 | 0 |
+| Espera pelo lock p95 | ≤ 25 ms | ≤ 500 ms |
+| **Outbox: pendentes no pico** | **10.700** | 1.324 |
+| **Outbox lag máximo** | **17,3 s** | 5,3 s |
+| Outbox: tempo para esvaziar | 4,1 s | 0,3 s |
+| Carteiras consistentes | 501/501 | |
+
+**Erro de medição encontrado no caminho.** A primeira execução desta rodada reportou outbox com "0 pendentes e 0 s de lag", o que é impossível a 300 req/s. A quarta revisão tinha bloqueado o `/metrics` no nginx, e o script lia a outbox por lá e ignorava o erro: o 404 virava zero. Uma amostragem direta no banco durante a carga mostrou até 142 pendentes. Agora o script lê cada réplica pela rede interna e **falha** se não conseguir ler, em vez de reportar zero. A mesma execução também mostrou p99 de 10 s na hot wallet; repetida com o script corrigido, deu 2,0 s, igual à rodada 3: foi variação do ambiente.
+
+**Achado: a outbox atrasa em saturação sustentada.** Na rodada 3 (200 usuários por 30 s), o lag máximo foi 5,6 s; dobrando a duração, chegou a 17 s e continuava subindo. Não é o publisher que é lento: ele esvazia 10.700 eventos em 4 s (~2.600/s) assim que a carga para. Durante a carga, ele espera por uma conexão do mesmo pool de 10 que as requisições HTTP disputam. Nenhum evento se perde, e o atraso some quando a carga cai, mas, sob saturação contínua, ele cresce sem limite. Correção: pool próprio para os workers (próximo passo 3).
+
 ## Análise
 
 **Correção sob carga.** Nas três rodadas, cerca de 25 mil operações, todas as 201 carteiras reconciliaram com o ledger, sem nenhum erro 5xx e sem nenhum conflito de concorrência. Os reenvios (2.200 no total) foram todos respondidos como replay, sem débito duplicado.
@@ -124,5 +164,5 @@ Conclusões:
 
 1. **Menos idas e voltas por transação:** juntar os três `SET LOCAL` num só comando e as duas consultas de idempotência numa só (por key **ou** id externo). Ganho direto em latência e throughput.
 2. **Pool por réplica dimensionado com o banco:** medir com 20 a 30 conexões por réplica, observando `wallet_lock_wait_seconds` e a CPU do PostgreSQL.
-3. **Publisher dedicado:** separar o publisher da outbox das réplicas que atendem tráfego, ou dar a ele um pool próprio, para o lag não crescer quando a API satura.
+3. **Publisher dedicado (confirmado pela rodada 6):** separar o publisher da outbox das réplicas que atendem tráfego, ou dar a ele um pool próprio, para o lag não crescer quando a API satura.
 4. **Hot wallets:** se aparecerem carteiras compartilhadas de alto volume, particionar o saldo em sub-carteiras.

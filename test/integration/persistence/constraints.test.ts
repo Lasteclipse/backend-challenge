@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import type { EntityManager } from '@mikro-orm/postgresql';
 import { newId } from '../../../src/domain/shared/id.ts';
 import { WagerTransactionKind as Kind } from '../../../src/domain/wagering/wager-transaction.ts';
+import { FailureCode } from '../../../src/domain/wagering/failure-code.ts';
 import { createTestDatabase, type TestDatabase } from '../support/database.ts';
 import { NOW, providerTx, repos, seedWallet } from '../support/seed.ts';
 
@@ -148,22 +149,30 @@ describe('wager_transactions', () => {
     );
   });
 
+  // Campos de negócio não aceitam UPDATE (trigger de imutabilidade): estes
+  // CHECKs são provados com INSERT de uma cópia da linha com a coluna trocada.
+  const cloneTx = (id: string, amountSql: string, referenceSql: string) =>
+    run(
+      `insert into wager_transactions (id, provider_id, external_transaction_id, idempotency_key, payload_hash, wallet_id,
+         player_id, round_id, game_id, kind, amount, currency, reference_external_transaction_id, status, created_at, updated_at)
+       select gen_random_uuid(), provider_id, external_transaction_id || '-copy', idempotency_key || '-copy', payload_hash,
+         wallet_id, player_id, round_id, game_id, kind, ${amountSql}, currency, ${referenceSql}, 'PENDING', now(), now()
+         from wager_transactions where id = ?`,
+      [id],
+    );
+
   test('REFUND sem referência é recusado', async () => {
     const { wallet } = await seedWallet(em, '0.00');
     const tx = providerTx(wallet, Kind.Refund, { reference: 'bet-x' });
     await repos(db.orm.em.fork()).transactions.insert(tx, NOW);
-    await expect(
-      run(`update wager_transactions set reference_external_transaction_id = null where id = ?`, [tx.id]),
-    ).rejects.toThrow(/wager_tx_reference_required_ck/);
+    await expect(cloneTx(tx.id, 'amount', 'null')).rejects.toThrow(/wager_tx_reference_required_ck/);
   });
 
   test('BET com valor zero é recusada', async () => {
     const { wallet } = await seedWallet(em, '0.00');
     const tx = providerTx(wallet, Kind.Bet);
     await repos(db.orm.em.fork()).transactions.insert(tx, NOW);
-    await expect(run(`update wager_transactions set amount = 0 where id = ?`, [tx.id])).rejects.toThrow(
-      /wager_tx_amount_ck/,
-    );
+    await expect(cloneTx(tx.id, '0', 'reference_external_transaction_id')).rejects.toThrow(/wager_tx_amount_ck/);
   });
 
   test('uma referência só pode ser revertida uma vez', async () => {
@@ -177,6 +186,64 @@ describe('wager_transactions', () => {
     // Nem outro REFUND, nem um ROLLBACK da mesma BET.
     await expect(insertReversal(Kind.Refund)).rejects.toThrow(/wager_tx_single_reversal_uq/);
     await expect(insertReversal(Kind.Rollback)).rejects.toThrow(/wager_tx_single_reversal_uq/);
+  });
+});
+
+describe('wager_transactions: imutabilidade (terceira revisão)', () => {
+  test('transação PROCESSED não muda: nem valor, nem status, nem resultado', async () => {
+    const { bet } = await walletWithBet('100.00');
+    for (const set of [
+      `amount = 1`,
+      `status = 'REJECTED', failure_code = 'INSUFFICIENT_FUNDS', processed_at = null`,
+      `updated_at = now()`,
+      `observed_balance = 0`,
+    ]) {
+      await expect(run(`update wager_transactions set ${set} where id = ?`, [bet.id])).rejects.toThrow(/terminal/);
+    }
+  });
+
+  test('transação REJECTED não pode ser "reaberta"', async () => {
+    const { wallet } = await seedWallet(em, '0.00');
+    const tx = providerTx(wallet, Kind.Bet, { amount: '5.00' });
+    tx.reject(FailureCode.InsufficientFunds);
+    await repos(db.orm.em.fork()).transactions.insert(tx, NOW);
+    await expect(
+      run(`update wager_transactions set status = 'PENDING', failure_code = null where id = ?`, [tx.id]),
+    ).rejects.toThrow(/terminal/);
+  });
+
+  test('campos de negócio não mudam nem com a transação pendente', async () => {
+    const { wallet } = await seedWallet(em, '0.00');
+    const tx = providerTx(wallet, Kind.Refund, { reference: 'bet-x', amount: '5.00' });
+    await repos(db.orm.em.fork()).transactions.insert(tx, NOW);
+    for (const set of [`amount = 500`, `kind = 'ROLLBACK'`, `wallet_id = wallet_id`, `payload_hash = repeat('0', 64)`]) {
+      const attempt = run(`update wager_transactions set ${set} where id = ?`, [tx.id]);
+      if (set === 'wallet_id = wallet_id') await attempt; // sem mudança real: permitido
+      else await expect(attempt).rejects.toThrow(/business fields are immutable/);
+    }
+    // Status, resultado e agendamento continuam evoluindo normalmente.
+    await run(`update wager_transactions set status = 'PENDING_REFERENCE', reference_attempts = 1 where id = ?`, [tx.id]);
+  });
+
+  test('DELETE é recusado, até para o dono das tabelas', async () => {
+    const { bet } = await walletWithBet('100.00');
+    await expect(run(`delete from wager_transactions where id = ?`, [bet.id])).rejects.toThrow(/cannot be deleted/);
+  });
+});
+
+describe('wallets: identidade imutável (terceira revisão)', () => {
+  test('dono, moeda e criação não mudam; saldo e versão continuam evoluindo pelo fluxo normal', async () => {
+    const { walletId } = await seedWallet(em, '0.00');
+    for (const set of [`player_id = 'outro-jogador'`, `currency = 'USD'`, `created_at = now() - interval '1 day'`]) {
+      await expect(run(`update wallets set ${set} where id = ?`, [walletId])).rejects.toThrow(/immutable/);
+    }
+    // updated_at sozinho pode mudar (o trigger deferred cuida de saldo e versão).
+    await run(`update wallets set updated_at = now() where id = ?`, [walletId]);
+  });
+
+  test('DELETE de wallet é recusado, até para o dono das tabelas', async () => {
+    const { walletId } = await seedWallet(em, '0.00');
+    await expect(run(`delete from wallets where id = ?`, [walletId])).rejects.toThrow(/cannot be deleted/);
   });
 });
 

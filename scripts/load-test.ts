@@ -105,10 +105,21 @@ function histogramQuantile(diff: Map<number, number>, q: number): number | undef
   return sorted.find(([, c]) => c >= q * total)?.[0];
 }
 
+/**
+ * /metrics de uma réplica, direto pela rede interna: o nginx não expõe /metrics.
+ * Falha alto em vez de devolver texto vazio: uma métrica que não pôde ser lida
+ * não pode virar "0" no relatório.
+ */
+async function scrapeMetrics(host: string): Promise<string> {
+  const res = await fetch(`http://${host}:3000/metrics`);
+  if (!res.ok) throw new Error(`/metrics em ${host} respondeu ${res.status}`);
+  return res.text();
+}
+
 /** /metrics de cada réplica, direto (o nginx distribuiria entre elas). */
 async function scrapeReplicas(): Promise<string> {
   const ips = (await lookup(APP_HOST, { all: true })).map((a) => a.address);
-  const texts = await Promise.all(ips.map((ip) => fetch(`http://${ip}:3000/metrics`).then((r) => r.text())));
+  const texts = await Promise.all(ips.map((ip) => scrapeMetrics(ip)));
   return texts.join('\n');
 }
 
@@ -132,6 +143,7 @@ async function runScenario(
   const samples: Sample[] = [];
   const lagSamples: number[] = [];
   const pendingSamples: number[] = [];
+  const samplerErrors: string[] = [];
   const deadline = Date.now() + durationS * 1000;
 
   // Amostra o outbox lag enquanto a carga roda.
@@ -139,11 +151,12 @@ async function runScenario(
   const sampler = (async () => {
     while (sampling) {
       try {
-        const t = await (await fetch(`${BASE_URL}/metrics`)).text();
+        // Gauges da outbox vêm do banco: iguais em todas as réplicas, basta uma.
+        const t = await scrapeMetrics(APP_HOST);
         lagSamples.push(sumSeries(t, 'outbox_lag_seconds'));
         pendingSamples.push(sumSeries(t, 'outbox_pending_messages'));
-      } catch {
-        /* ignora */
+      } catch (err) {
+        samplerErrors.push(String(err));
       }
       await Bun.sleep(500);
     }
@@ -161,12 +174,15 @@ async function runScenario(
   const elapsedS = (performance.now() - started) / 1000;
   sampling = false;
   await sampler;
+  if (pendingSamples.length === 0) {
+    throw new Error(`nenhuma amostra da outbox foi lida: ${samplerErrors[0] ?? 'sem erro registrado'}`);
+  }
 
   // Quanto tempo a outbox leva para esvaziar depois da carga.
   const drainStart = performance.now();
   let drained = false;
   while (performance.now() - drainStart < 60_000) {
-    const t = await (await fetch(`${BASE_URL}/metrics`)).text();
+    const t = await scrapeMetrics(APP_HOST);
     if (sumSeries(t, 'outbox_pending_messages') === 0) {
       drained = true;
       break;

@@ -1,7 +1,13 @@
 import { DomainError, InvalidArgumentError } from '../../domain/shared/domain-error.ts';
 import { InboxMessage } from '../../domain/messaging/inbox-message.ts';
+import { requireNonEmpty } from '../../domain/shared/guards.ts';
 import { sha256Hex } from '../../domain/wagering/payload-hash.ts';
-import { IdempotencyConflictError, TransientInfrastructureError, WalletNotFoundError } from '../errors.ts';
+import {
+  IdempotencyConflictError,
+  InboxPayloadConflictError,
+  TransientInfrastructureError,
+  WalletNotFoundError,
+} from '../errors.ts';
 import { systemClock, type Clock, type TransactionalRepositories, type UnitOfWork } from '../ports/unit-of-work.ts';
 import {
   isIdempotencyRace,
@@ -72,7 +78,7 @@ export class ConsumeWagerMessageUseCase {
       providerId: message.parsed.command.providerId,
     };
 
-    const payloadHash = sha256Hex(rawBody);
+    const payloadHash = inboxPayloadHash(message);
     const attempt = () => this.uow.run((repos) => this.consumeWithin(repos, message, payloadHash));
     try {
       try {
@@ -85,6 +91,9 @@ export class ConsumeWagerMessageUseCase {
     } catch (err) {
       if (err instanceof IdempotencyConflictError) {
         return { action: 'ack', reason: 'conflict', existingTransactionId: err.existingTransactionId, meta };
+      }
+      if (err instanceof InboxPayloadConflictError) {
+        return { action: 'dead-letter', reason: err.message, code: err.code, meta };
       }
       if (err instanceof WalletNotFoundError) return { action: 'dead-letter', reason: err.message, code: err.code, meta };
       if (err instanceof DomainError) return { action: 'dead-letter', reason: err.message, code: err.code, meta };
@@ -107,7 +116,15 @@ export class ConsumeWagerMessageUseCase {
       receivedAt: now,
     });
     inbox.markProcessed(now);
-    if (!(await repos.inbox.register(inbox))) return { action: 'ack', reason: 'duplicate' };
+    if (!(await repos.inbox.register(inbox))) {
+      // Reentrega legítima traz o mesmo conteúdo. messageId reaproveitado com
+      // outro conteúdo é erro do produtor: não descartar em silêncio.
+      const registered = await repos.inbox.findPayloadHash(this.consumerName, message.messageId);
+      if (registered !== undefined && registered !== payloadHash) {
+        throw new InboxPayloadConflictError(message.messageId);
+      }
+      return { action: 'ack', reason: 'duplicate' };
+    }
 
     const result = await this.processWager.executeWithin(repos, message.parsed, {
       correlationId: message.messageId,
@@ -131,7 +148,7 @@ export class ConsumeWagerMessageUseCase {
       const inbox = InboxMessage.receive({
         messageId: message.messageId,
         consumerName: this.consumerName,
-        payloadHash: sha256Hex(rawBody),
+        payloadHash: inboxPayloadHash(message),
         receivedAt: now,
       });
       inbox.markProcessed(now);
@@ -155,16 +172,13 @@ export class ConsumeWagerMessageUseCase {
     if (envelope.type !== WAGER_MESSAGE_TYPE) {
       throw new InvalidArgumentError(`unsupported message type "${String(envelope.type)}"`);
     }
-    const messageId = envelope.messageId;
-    if (typeof messageId !== 'string' || messageId.trim() === '' || messageId.length > 255) {
-      throw new InvalidArgumentError('messageId must be a non-empty string up to 255 characters');
-    }
+    const messageId = requireNonEmpty(envelope.messageId, 'messageId');
     const data = envelope.data;
     if (typeof data !== 'object' || data === null) throw new InvalidArgumentError('data must be an object');
     const d = data as Record<string, unknown>;
     const money = d.money as Record<string, unknown> | undefined;
     const command: ProcessWagerCommand = {
-      idempotencyKey: String(d.idempotencyKey ?? ''),
+      idempotencyKey: asString(d.idempotencyKey, 'idempotencyKey'),
       providerId: asString(d.providerId, 'providerId'),
       externalTransactionId: asString(d.externalTransactionId, 'externalTransactionId'),
       playerId: asString(d.playerId, 'playerId'),
@@ -184,6 +198,15 @@ export class ConsumeWagerMessageUseCase {
     // Mesma validação da API: identidade do provedor e regras de valor iguais nos dois canais.
     return { messageId, parsed: this.processWager.parse(command) };
   }
+}
+
+/**
+ * Hash do conteúdo de negócio da mensagem: key + payloadHash da operação.
+ * Metadados de transporte (occurredAt, formatação do JSON) não entram: um
+ * reenvio do produtor com o mesmo conteúdo continua sendo duplicata.
+ */
+function inboxPayloadHash(message: ParsedMessage): string {
+  return sha256Hex(`${WAGER_MESSAGE_TYPE}\n${message.parsed.command.idempotencyKey}\n${message.parsed.payloadHash}`);
 }
 
 /** Melhor esforço para identificar uma mensagem inválida no log (sem confiar no formato). */

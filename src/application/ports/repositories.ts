@@ -65,6 +65,8 @@ export interface InboxRepository {
    * estava registrada (reentrega): quem chama não deve processar de novo.
    */
   register(message: InboxMessage): Promise<boolean>;
+  /** Hash do conteúdo com que a mensagem foi registrada (para detectar messageId reaproveitado). */
+  findPayloadHash(consumerName: string, messageId: string): Promise<string | undefined>;
 }
 
 export interface LedgerPage {
